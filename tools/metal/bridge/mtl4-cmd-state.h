@@ -807,7 +807,7 @@ static void mtl4_cmd_init(void)
             fprintf(stderr, "winmac_metal: newMTL4CommandQueue failed; using Metal 3\n");
             return;
         }
-        if (residency && !detach_on()) [q4 addResidencySet:residency];
+        residency_attach_m4_queue(q4);
 
         id<MTLSharedEvent> xev = [device newSharedEvent];
         id<MTLFence> f4 = [device newFence];

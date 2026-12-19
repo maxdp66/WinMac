@@ -75,10 +75,7 @@ static void mtl4_fg_project_sync_residency(void)
         mtl4_proj_res_m = fg_project_motion;
         if (mtl4_proj_res_m) make_resident(mtl4_proj_res_m);
     }
-    os_unfair_lock_lock(&residency_lock);
-    drain_pending_residency();
-    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-    os_unfair_lock_unlock(&residency_lock);
+    residency_commit_dirty(NULL);
 }
 
 static __strong id mfx4_temporal;
@@ -143,7 +140,7 @@ static void mtl4_fx_init(void)
             fprintf(stderr, "winmac_metal: mtl4 display queue creation failed\n");
             return;
         }
-        if (residency && !detach_on()) [dq4 addResidencySet:residency];
+        residency_attach_m4_queue(dq4);
 
         mtl4_fx_compiler = comp;
         mtl4_disp_queue = dq4;
@@ -390,10 +387,7 @@ static int fg_pass_capture_mtl4(
     int cap_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
     if (!mtl4_wait_sem(mtl4_pres_sem[cap_slot], "present_fg_pass_cap")) return 0;
 
-    os_unfair_lock_lock(&residency_lock);
-    drain_pending_residency();
-    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-    os_unfair_lock_unlock(&residency_lock);
+    residency_commit_dirty(NULL);
 
     int ov = fg_pass_reverse_z_override();
     int rev = (ov >= 0) ? ov : (t->depth_reversed == 1 ? 1 : 0);
@@ -412,7 +406,7 @@ static int fg_pass_capture_mtl4(
 
     [calloc4 reset];
     [cb_cap4 beginCommandBufferWithAllocator:calloc4];
-    if (residency && detach_on()) [cb_cap4 useResidencySet:residency];
+    residency_use_on_m4_cb(cb_cap4);
 
     id<MTL4ComputeCommandEncoder> ce = [cb_cap4 computeCommandEncoder];
     if (!ce) {
@@ -755,10 +749,7 @@ static BOOL present_mtl4_body_impl(
                                 [q4 waitForEvent:mtl4_xev value:mtl4_disp_done_val];
                                 mtl4_disp_done_val = 0;
                             }
-                            os_unfair_lock_lock(&residency_lock);
-                            drain_pending_residency();
-                            if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-                            os_unfair_lock_unlock(&residency_lock);
+                            residency_commit_dirty(NULL);
 
                             int clean = fg_clean();
                             float dt = (clean && fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
@@ -778,7 +769,7 @@ static BOOL present_mtl4_body_impl(
                             id<MTL4CommandBuffer> cb_fg4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[fg_slot];
                             [fgalloc reset];
                             [cb_fg4 beginCommandBufferWithAllocator:fgalloc];
-                            if (residency && detach_on()) [cb_fg4 useResidencySet:residency];
+                            residency_use_on_m4_cb(cb_fg4);
 
                             id fg_gth = mtl4_gt_acquire(1500);
                             struct gt_rec fg_gtr[2];
@@ -972,17 +963,14 @@ static BOOL present_mtl4_body_impl(
                 [q4 waitForEvent:mtl4_xev value:mtl4_disp_done_val];
                 mtl4_disp_done_val = 0;
             }
-            os_unfair_lock_lock(&residency_lock);
-            drain_pending_residency();
-            if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-            os_unfair_lock_unlock(&residency_lock);
+            residency_commit_dirty(NULL);
 
             id<MTLTexture> seed_src = split ? fg_curr_color : present_src;
             id<MTL4CommandAllocator> salloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[seed_slot];
             id<MTL4CommandBuffer> cb_seed4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[seed_slot];
             [salloc reset];
             [cb_seed4 beginCommandBufferWithAllocator:salloc];
-            if (residency && detach_on()) [cb_seed4 useResidencySet:residency];
+            residency_use_on_m4_cb(cb_seed4);
 
             id<MTL4ComputeCommandEncoder> sce = [cb_seed4 computeCommandEncoder];
             [sce waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
@@ -1039,7 +1027,7 @@ static BOOL present_mtl4_body_impl(
 
         [ialloc reset];
         [cb_i4 beginCommandBufferWithAllocator:ialloc];
-        if (residency && detach_on()) [cb_i4 useResidencySet:residency];
+        residency_use_on_m4_cb(cb_i4);
 
         id<MTLTexture> itarget = drawable_interp.texture;
         MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
@@ -1047,10 +1035,7 @@ static BOOL present_mtl4_body_impl(
             ? mtl4_fx4_prepare(disp_out_c, itarget.pixelFormat, (NSUInteger)iviewport.width, (NSUInteger)iviewport.height, &disp_i_retain)
             : nil;
         if (iscaled) {
-            os_unfair_lock_lock(&residency_lock);
-            drain_pending_residency();
-            if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-            os_unfair_lock_unlock(&residency_lock);
+            residency_commit_dirty(NULL);
             id<MTL4ComputeCommandEncoder> sbc = [cb_i4 computeCommandEncoder];
             if (mtl4_disp_fence_armed) [sbc waitForFence:mtl4_disp_fence beforeEncoderStages:MTLStageBlit];
             [sbc copyFromTexture:disp_out_c toTexture:fx4_in];
@@ -1170,7 +1155,7 @@ static BOOL present_mtl4_body_impl(
     if (present_src) [real_retain addObject:present_src];
     [ralloc reset];
     [cb_r4 beginCommandBufferWithAllocator:ralloc];
-    if (residency && detach_on()) [cb_r4 useResidencySet:residency];
+    residency_use_on_m4_cb(cb_r4);
 
 #ifdef WINMAC_HAVE_FSR4
     if (fsr4_requested() && atomic_fetch_add(&fsr4_presents, 1) == 1799 && !atomic_load(&fsr4_encoded))
@@ -1182,10 +1167,7 @@ static BOOL present_mtl4_body_impl(
         ? mtl4_fx4_prepare(plane, target.pixelFormat, (NSUInteger)viewport.width, (NSUInteger)viewport.height, &real_retain)
         : nil;
     if (scaled) {
-        os_unfair_lock_lock(&residency_lock);
-        drain_pending_residency();
-        if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-        os_unfair_lock_unlock(&residency_lock);
+        residency_commit_dirty(NULL);
         id<MTL4ComputeCommandEncoder> fbc = [cb_r4 computeCommandEncoder];
         if (mtl4_disp_fence_armed) [fbc waitForFence:mtl4_disp_fence beforeEncoderStages:MTLStageBlit];
         [fbc copyFromTexture:plane toTexture:fx4_in];
@@ -1252,10 +1234,7 @@ static BOOL present_mtl4_body_impl(
     }
     [renc endEncoding];
 
-    os_unfair_lock_lock(&residency_lock);
-    drain_pending_residency();
-    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
-    os_unfair_lock_unlock(&residency_lock);
+    residency_commit_dirty(NULL);
 
     [cb_r4 endCommandBuffer];
     dispatch_semaphore_t rsem = mtl4_pres_sem[rp_slot];
