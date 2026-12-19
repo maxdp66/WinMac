@@ -3043,7 +3043,10 @@ static NTSTATUS release_handle(void *p)
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
         int is_tex = [object conformsToProtocol:@protocol(MTLTexture)];
-        if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+        // Texture views and typed buffer views inherit residency from their parent
+        // resource and are never added to the residency set individually.
+        int is_view = is_tex && (((id<MTLTexture>)object).parentTexture != nil || ((id<MTLTexture>)object).buffer != nil);
+        if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             unresident(object);
         }
         if ([object conformsToProtocol:@protocol(MTLHeap)] && ((id<MTLHeap>)object).type == MTLHeapTypePlacement) {
@@ -3054,7 +3057,7 @@ static NTSTATUS release_handle(void *p)
             if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
                 u64 n = ((id<MTLBuffer>)object).length;
                 atomic_fetch_sub([((id<MTLBuffer>)object).label isEqualToString:@"w"] ? &mem_wrap : &mem_buf, (long long)n);
-            } else if (is_tex && ((id<MTLTexture>)object).parentTexture == nil && ((id<MTLTexture>)object).buffer == nil) {
+            } else if (is_tex && !is_view) {
                 atomic_fetch_sub(&mem_tex, (long long)((id<MTLTexture>)object).allocatedSize);
             }
         }

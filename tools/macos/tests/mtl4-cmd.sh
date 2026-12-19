@@ -48,7 +48,7 @@ done
 #include <string.h>
 typedef uint64_t u64;
 HDR
-    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p' "$ROOT/tools/macos/metal-bridge.sh"
+    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p; /^struct memory_args /p; /^struct view_args /p; /^struct buffer_view_args /p' "$ROOT/tools/macos/metal-bridge.sh"
     cat <<'OBJC'
 static u64 f32_bits(float v) { uint32_t u = 0; memcpy(&u, &v, 4); return (u64)u; }
 
@@ -239,6 +239,31 @@ int main(int argc, char **argv) {
         }
         for (int i = 0; i < 512; i++) {
             if (bptr[i] != 0xA5) { fprintf(stderr, "B2[%d] = 0x%02x != 0xA5\n", i, bptr[i]); return 21; }
+        }
+
+        // Verify releasing texture views and typed buffer views does not disturb residency.
+        {
+            struct memory_args ma0 = { .detail = 1 }, ma1 = { .detail = 1 };
+            struct view_args va = {
+                .texture = t_src.handle, .format = 70, .type = 2,
+                .level = 0, .levels = 1, .slice = 0, .slices = 1, .swizzle = 0x05040302ull
+            };
+            struct buffer_view_args bva = {
+                .buffer = ba.handle, .offset = 0, .width = 16, .format = 70, .bytes_per_texel = 4
+            };
+            calls[20](&ma0);
+            if (calls[14](&va) || !va.ok || calls[15](&bva) || !bva.ok) {
+                fprintf(stderr, "view/buffer_view create failed (v=%llu bv=%llu)\n", va.ok, bva.ok);
+                return 22;
+            }
+            struct release_args rv1 = { .handle = va.handle }, rv2 = { .handle = bva.handle };
+            calls[5](&rv1);
+            calls[5](&rv2);
+            calls[20](&ma1);
+            if (ma1.resident != ma0.resident) {
+                fprintf(stderr, "view release mutated resident bytes: %llu != %llu\n", ma1.resident, ma0.resident);
+                return 23;
+            }
         }
 
         // Release handles cleanly.
