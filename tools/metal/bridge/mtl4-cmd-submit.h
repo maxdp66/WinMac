@@ -2634,6 +2634,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     gt_cur->pipe = GT_MFX_TEMPORAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_TEMPORAL;
                                 }
                                 [ts4 encodeToCommandBuffer:cb4];
+                                ts4.colorTexture = nil; ts4.depthTexture = nil;
+                                ts4.motionTexture = nil; ts4.outputTexture = nil;
+                                ts4.exposureTexture = nil; ts4.reactiveMaskTexture = nil;
                                 if (gt4_heap && gt_cur) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
                                     gt_n++; gt_cur = NULL;
@@ -2748,6 +2751,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             mfx_temporal.reset = (reset || just_created) ? YES : NO;
                             mfx_temporal.fence = nil; // Ordering handled by mtl4_xev shared event.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            if (residency && detach_on()) [mfx_cb useResidencySet:residency];
                             mtl4_sync_to_m3(mfx_cb);
                             int encoded_fsr4 = 0;
 #ifdef WINMAC_HAVE_FSR4
@@ -2765,6 +2769,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             previous_f4 = current_f4;
 #endif
                             if (!encoded_fsr4) [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            mfx_temporal.colorTexture = nil; mfx_temporal.depthTexture = nil;
+                            mfx_temporal.motionTexture = nil; mfx_temporal.outputTexture = nil;
+                            mfx_temporal.exposureTexture = nil; mfx_temporal.reactiveMaskTexture = nil;
                             mtl4_sync_from_m3(mfx_cb);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
@@ -2924,6 +2931,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     gt_cur->pipe = GT_MFX_SPATIAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_SPATIAL;
                                 }
                                 [ss4 encodeToCommandBuffer:cb4];
+                                ss4.colorTexture = nil; ss4.outputTexture = nil;
                                 if (gt4_heap && gt_cur) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
                                     gt_n++; gt_cur = NULL;
@@ -2981,8 +2989,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = nil;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            if (residency && detach_on()) [mfx_cb useResidencySet:residency];
                             mtl4_sync_to_m3(mfx_cb);
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            mfx_spatial.colorTexture = nil; mfx_spatial.outputTexture = nil;
                             mtl4_sync_from_m3(mfx_cb);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
@@ -3111,6 +3121,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (done_gtr) memcpy(done_gtr, gt_rec, (size_t)done_gtn * sizeof(struct gt_rec));
         }
 
+        NSMutableArray<id<MTLAllocation>> *sub4_defer_unres = defer_unresident_take();
         uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
@@ -3127,6 +3138,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             free(done_gtr);
             if (cb_post_done) { for (void (^blk)(int) in cb_post_done) blk(fb_ok); }
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
+            defer_unresident_drain(sub4_defer_unres);
             (void)cb_retain;
             mtl4_comp_mark(serial);
             dispatch_semaphore_signal(done_sem);

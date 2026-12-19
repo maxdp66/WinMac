@@ -106,6 +106,7 @@ pub(crate) fn section_gone(handle: Handle) {
     if !LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
         LAZY_SECTIONS.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     }
+    SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
 }
 
 /// Whether `handle` is a section's buffer that is not resident yet.
@@ -139,9 +140,9 @@ pub(crate) fn resident_now(handle: Handle, why: usize) {
 }
 
 /// The 64 KiB pages of sections made without residency that a view handed
-/// to GPU work or named in the page tables has shown (by GPU address): what
-/// sections of one page each would have had resident.
-static SECTION_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+/// to GPU work or named in the page tables has shown (by GPU address), keyed
+/// by section handle so released sections drop their tracked pages.
+static SECTION_PAGES: Mutex<BTreeMap<Handle, std::collections::BTreeSet<u64>>> = Mutex::new(BTreeMap::new());
 
 /// A view of `len` bytes at GPU address `gpu` of the section whose buffer is
 /// `handle` is used for the first time: its pages are counted.
@@ -150,8 +151,9 @@ pub(crate) fn section_pages_used(handle: Handle, gpu: u64, len: usize) {
         return;
     }
     let mut pages = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = pages.entry(handle).or_default();
     for page in (gpu >> 16)..(gpu + len as u64).div_ceil(1 << 16) {
-        pages.insert(page);
+        entry.insert(page);
     }
 }
 
@@ -173,7 +175,14 @@ pub(crate) fn lazy_section_use() -> [u64; 5] {
             touched += w.len as u64;
         }
     }
-    let pages = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    let pages = {
+        let map = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut distinct = std::collections::BTreeSet::new();
+        for set in map.values() {
+            distinct.extend(set.iter().copied());
+        }
+        distinct.len() as u64
+    };
     [SECTION_WHY[0].load(Ordering::Relaxed), SECTION_WHY[1].load(Ordering::Relaxed), mapped, touched, pages << 16]
 }
 
@@ -3144,5 +3153,27 @@ mod tests {
         assert!(recorded.contains(&(step(2) as u64)), "constituent step 2 recorded");
         assert!(recorded.contains(&9001), "superseded owned span wrap_id recorded");
         assert!(!recorded.contains(&9999), "replacement span wrap_id not recorded");
+    }
+
+    #[test]
+    fn section_pages_cleared_on_section_gone() {
+        let h1: Handle = 0xfeed_0001;
+        let h2: Handle = 0xfeed_0002;
+        section_lazy(h1, 256 << 10);
+        section_lazy(h2, 256 << 10);
+        section_pages_used(h1, 0x1000_0000, 128 << 10);
+        section_pages_used(h2, 0x2000_0000, 64 << 10);
+        {
+            let map = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.get(&h1).map(|s| s.len()), Some(2));
+            assert_eq!(map.get(&h2).map(|s| s.len()), Some(1));
+        }
+        section_gone(h1);
+        {
+            let map = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!map.contains_key(&h1), "released section must drop its tracked pages");
+            assert_eq!(map.get(&h2).map(|s| s.len()), Some(1));
+        }
+        section_gone(h2);
     }
 }

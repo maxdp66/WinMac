@@ -47,31 +47,31 @@ static id<MTLTexture> mtl4_proj_res_d, mtl4_proj_res_m;
 
 static void mtl4_fg_project_release(void)
 {
-    if (mtl4_proj_res_map) { unresident(mtl4_proj_res_map); mtl4_proj_res_map = nil; }
-    if (mtl4_proj_res_cam) { unresident(mtl4_proj_res_cam); mtl4_proj_res_cam = nil; }
-    if (mtl4_proj_res_d) { unresident(mtl4_proj_res_d); mtl4_proj_res_d = nil; }
-    if (mtl4_proj_res_m) { unresident(mtl4_proj_res_m); mtl4_proj_res_m = nil; }
+    if (mtl4_proj_res_map) { defer_unresident(mtl4_proj_res_map); mtl4_proj_res_map = nil; }
+    if (mtl4_proj_res_cam) { defer_unresident(mtl4_proj_res_cam); mtl4_proj_res_cam = nil; }
+    if (mtl4_proj_res_d) { defer_unresident(mtl4_proj_res_d); mtl4_proj_res_d = nil; }
+    if (mtl4_proj_res_m) { defer_unresident(mtl4_proj_res_m); mtl4_proj_res_m = nil; }
 }
 
 static void mtl4_fg_project_sync_residency(void)
 {
     if (mtl4_proj_res_map != fg_project_map) {
-        if (mtl4_proj_res_map) unresident(mtl4_proj_res_map);
+        if (mtl4_proj_res_map) defer_unresident(mtl4_proj_res_map);
         mtl4_proj_res_map = fg_project_map;
         if (mtl4_proj_res_map) make_resident(mtl4_proj_res_map);
     }
     if (mtl4_proj_res_cam != fg_project_camera) {
-        if (mtl4_proj_res_cam) unresident(mtl4_proj_res_cam);
+        if (mtl4_proj_res_cam) defer_unresident(mtl4_proj_res_cam);
         mtl4_proj_res_cam = fg_project_camera;
         if (mtl4_proj_res_cam) make_resident(mtl4_proj_res_cam);
     }
     if (mtl4_proj_res_d != fg_project_depth) {
-        if (mtl4_proj_res_d) unresident(mtl4_proj_res_d);
+        if (mtl4_proj_res_d) defer_unresident(mtl4_proj_res_d);
         mtl4_proj_res_d = fg_project_depth;
         if (mtl4_proj_res_d) make_resident(mtl4_proj_res_d);
     }
     if (mtl4_proj_res_m != fg_project_motion) {
-        if (mtl4_proj_res_m) unresident(mtl4_proj_res_m);
+        if (mtl4_proj_res_m) defer_unresident(mtl4_proj_res_m);
         mtl4_proj_res_m = fg_project_motion;
         if (mtl4_proj_res_m) make_resident(mtl4_proj_res_m);
     }
@@ -229,8 +229,8 @@ static id<MTLTexture> mtl4_fx4_prepare(
     if (fx4_scaler || fx4_in || fx4_out) {
         if (!*cb_retain) *cb_retain = [NSMutableArray new];
         if (fx4_scaler) [*cb_retain addObject:fx4_scaler];
-        if (fx4_in) { unresident(fx4_in); [*cb_retain addObject:fx4_in]; }
-        if (fx4_out) { unresident(fx4_out); [*cb_retain addObject:fx4_out]; }
+        if (fx4_in) { defer_unresident(fx4_in); [*cb_retain addObject:fx4_in]; }
+        if (fx4_out) { defer_unresident(fx4_out); [*cb_retain addObject:fx4_out]; }
         fx4_scaler = nil; fx4_in = nil; fx4_out = nil;
     }
     if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device]) { fx4_failed = 1; return nil; }
@@ -332,16 +332,30 @@ static void mtl4_draw_panels(
     id<MTL4RenderCommandEncoder> renc, id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f,
     id<MTLBuffer> ubuf, size_t *uused, MTLViewport viewport) API_AVAILABLE(macos(26.0))
 {
-    if ((!panels_shown && !rt_view_tex) || !panel_pipeline) return;
+    if (!panel_pipeline) return;
+    id<MTLTexture> snap[PANELS];
+    u64 pplace[PANELS], pinset[PANELS];
+    int shown = 0;
+    os_unfair_lock_lock(&panel_lock);
+    shown = panels_shown;
+    if (shown) {
+        for (int i = 0; i < PANELS; i++) {
+            snap[i] = panel_tex[i];
+            pplace[i] = panel_place[i];
+            pinset[i] = panel_inset[i];
+        }
+    }
+    os_unfair_lock_unlock(&panel_lock);
+    if (!shown && !rt_view_tex) return;
     for (int i = 0; i <= PANELS; i++) {
-        id<MTLTexture> t = i < PANELS ? panel_tex[i] : rt_view_tex;
+        id<MTLTexture> t = i < PANELS ? (shown ? snap[i] : nil) : rt_view_tex;
         if (!t) continue;
         float tw = (float)viewport.width, th = (float)viewport.height;
         float w = (float)t.width, h = (float)t.height;
-        float inset = i < PANELS ? (float)panel_inset[i] : 16.0f;
+        float inset = i < PANELS ? (float)pinset[i] : 16.0f;
         struct fps_hud_uniform u;
         memset(&u, 0, sizeof(u));
-        u64 place = i < PANELS ? panel_place[i] : 1;
+        u64 place = i < PANELS ? pplace[i] : 1;
         u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
         u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
         u.rect[2] = w;
@@ -1049,6 +1063,7 @@ static BOOL present_mtl4_body_impl(
             ss4.inputContentHeight = fx4_ih;
             ss4.fence = mtl4_disp_fence;
             [ss4 encodeToCommandBuffer:cb_i4];
+            ss4.colorTexture = nil; ss4.outputTexture = nil;
         }
 
         MTL4RenderPassDescriptor *ipass = [MTL4RenderPassDescriptor new];
@@ -1183,6 +1198,7 @@ static BOOL present_mtl4_body_impl(
         ss4.inputContentHeight = fx4_ih;
         ss4.fence = mtl4_disp_fence;
         [ss4 encodeToCommandBuffer:cb_r4];
+        ss4.colorTexture = nil; ss4.outputTexture = nil;
     }
 
     MTL4RenderPassDescriptor *rpass = [MTL4RenderPassDescriptor new];
@@ -1244,9 +1260,11 @@ static BOOL present_mtl4_body_impl(
     [cb_r4 endCommandBuffer];
     dispatch_semaphore_t rsem = mtl4_pres_sem[rp_slot];
     uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+    NSMutableArray<id<MTLAllocation>> *real_defer_unres = defer_unresident_take();
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
+        defer_unresident_drain(real_defer_unres);
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
             mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
