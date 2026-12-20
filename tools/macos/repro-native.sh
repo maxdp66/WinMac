@@ -85,6 +85,15 @@ if [ -n "${WINMAC_SET:-}" ]; then
         esac
     done < "$_set_file"
 fi
+# WINMAC_METAL_DIAG=1 (any value but 0; WinMac.app: Advanced, switch on): the measuring switches of a run that is kept for reading, in one
+# (docs/tuning.md, "Where the GPU time goes"): GPU time per pass with program names and the vertex / fragment split, a
+# line for every frame over 100 ms with the host's paging and the uploads, and the draw, dispatch, encoder and barrier
+# counts. It slows the run a little; none of them changes what is drawn. Each still takes its own value from the caller.
+if [ -n "${WINMAC_METAL_DIAG+x}" ] && [ "$WINMAC_METAL_DIAG" != 0 ]; then
+    d WINMAC_METAL_GPU_TIMES 1
+    d WINMAC_PROGRAM_NAMES 1
+    d WINMAC_METAL_HITCH_MS 100
+fi
 d WINMAC_GPU metal
 if [ "$WINE_IS_ARM64" = 1 ]; then
     BRIDGE_DIR="${BRIDGE_DIR:-metal-arm64}"

@@ -160,6 +160,17 @@ The first column estimates GPU milliseconds per rendered frame, counting all dis
 
 **Default resolution** is the title's own unless `WINMAC_OUTPUT` sets it (below): 1920x1080 output in the Series S profile, 1120×624 internal rendering at Balanced (58%) on the supported build, scaled up by MetalFX temporal on native Metal. A smaller size set in the title's own saved settings leaves the output at 1920x1080.
 
+### Where the GPU time goes
+
+For a Mac that stays far under its rate (an M1 Pro 16 GB at 8 to 10 fps with `gpu_ms` close to `frame_ms`), keep a log of one run in the world with every measuring switch on: `WINMAC_METAL_DIAG=1` in front of `tools/macos/play-logged.sh <name>` (or `WINMAC_GAME_EXE=... WINMAC_METAL_DIAG=1 tools/macos/play-logged.sh <name>`), or in WinMac.app turn on **Keep session log in bench-logs** and, on the Advanced page, the switch `WINMAC_METAL_DIAG` (the log is `bench-logs/winmac-<id>.log` in the WinMac folder). It sets `WINMAC_METAL_GPU_TIMES=1`, `WINMAC_PROGRAM_NAMES=1` and `WINMAC_METAL_HITCH_MS=100` unless the caller gave them; none changes what is drawn, and the GPU timestamps cost a little time themselves, so compare fps with them off.
+
+Every 5 s the log then has, on native Metal:
+
+- `winmac_metal: gpu times (5 s ...)`: GPU ms in compute encoders and render passes, then `render stage split`: how much of the passes' time was the vertex stage and how much the fragment stage (geometry against pixels; the two can add up to less than the pass), `gpu per frame`, and `by render program <handle>` rows: the passes that began with each render pipeline, their ms, vertex and fragment parts, draws and the pipeline's name (`<vertex program> / <pixel program>`). `by pipeline` rows (compute) are followed by a `= <name>` line. Names come from the shader containers (`WINMAC_PROGRAM_NAMES=1` also logs each program when it is first seen). `WINMAC_METAL_GPU_STAGES=0` leaves the stage samples out, and `WINMAC_METAL_GPU_TIMES_ROWS=<n>` sets the number of rows. Passes with several pipelines are named by the first and counted `with other pipelines too`. The stage split needs a device that samples at stage boundaries; others print no `render stage split` line.
+- `winmac_metal: frame counts`: per presented frame, the draws, dispatches (and indirect ones), compute, render and blit encoders, barriers the title asked for and submissions. On by `WINMAC_METAL_HITCH_MS`, `WINMAC_METAL_GPU_TIMES`, or `WINMAC_METAL_FRAME_COUNTS=1` (`=0` off); nothing is counted otherwise. The count is of the default command path (not `WINMAC_METAL4_CMD`).
+
+With `WINMAC_METAL_HITCH_MS=<n>` (the `16gb` set has 500), every frame over n ms writes `metal hitch: ...` as before and a `metal hitch host:` line: pages read in from disk or the compressor (`pageins`), written out, faults, swap and compressor counts in that frame, memory left, this process's footprint and its change, and where the uploads' time went (`upload_full_ms` for the once-a-frame refresh, `upload_untried_ms` for textures tried late, and the staging chunks queued).
+
 ### Compute ray measurements on the M5 Pro
 
 The following runs used a 24 GB M5 Pro, the same nighttime save, 1280×720 rendering, 1920×1080 output and frame generation off. Eight compute helper replacements, since removed from the repository, were active throughout. `tools/macos/score-window.py 76 105` selected about 25 seconds of gameplay per log. The camera angle matched, traffic varied and all four runs reported zero GPU errors.

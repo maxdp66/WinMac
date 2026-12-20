@@ -109,6 +109,35 @@ pub(crate) struct HostMemoryArgs {
     pub(crate) compressor: u64,
     pub(crate) has_swap: u64,
     pub(crate) swap: u64,
+    /// In: not zero for the paging counters only (no sysctls), as a diagnostic reads them every frame.
+    pub(crate) vm_only: u64,
+    /// Out: the counters below were read (`host_statistics64` and the task's footprint).
+    pub(crate) has_vm: u64,
+    pub(crate) free_pages: u64,
+    pub(crate) pageins: u64,
+    pub(crate) pageouts: u64,
+    pub(crate) faults: u64,
+    pub(crate) swapins: u64,
+    pub(crate) swapouts: u64,
+    pub(crate) compressions: u64,
+    pub(crate) decompressions: u64,
+    pub(crate) page_size: u64,
+    pub(crate) footprint: u64,
+}
+
+/// The host's paging counters, counted since boot, and this process's footprint (the long frame's line,
+/// `WINMAC_METAL_HITCH_MS`, takes the difference from the frame before).
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HostVm {
+    pub(crate) free_bytes: u64,
+    pub(crate) pageins: u64,
+    pub(crate) pageouts: u64,
+    pub(crate) faults: u64,
+    pub(crate) swapins: u64,
+    pub(crate) swapouts: u64,
+    pub(crate) compressions: u64,
+    pub(crate) decompressions: u64,
+    pub(crate) footprint: u64,
 }
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion

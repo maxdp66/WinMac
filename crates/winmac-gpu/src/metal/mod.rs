@@ -568,6 +568,25 @@ impl Metal {
         ))
     }
 
+    /// The host's paging counters and this process's footprint, for the long frame's line
+    /// (`WINMAC_METAL_HITCH_MS`); a call to the kernel and no sysctl.
+    pub(crate) fn host_vm(&self) -> Option<bridge::HostVm> {
+        let mut a = HostMemoryArgs { vm_only: 1, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::HostMemory, &mut a) };
+        (a.has_vm != 0).then(|| bridge::HostVm {
+            free_bytes: a.free_pages * a.page_size,
+            pageins: a.pageins,
+            pageouts: a.pageouts,
+            faults: a.faults,
+            swapins: a.swapins,
+            swapouts: a.swapouts,
+            compressions: a.compressions,
+            decompressions: a.decompressions,
+            footprint: a.footprint,
+        })
+    }
+
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
@@ -829,6 +848,10 @@ struct Presenting {
     /// At the frame before: the guard lock's waits (us), and the bridge's
     /// submit, the GPU's busy and the uploads' time (ns), all since the start.
     clocks: [u64; 4],
+    /// At the frame before: the host's paging counters, and the upload split
+    /// (`queue::upload_split`), for a long frame's line.
+    vm: Option<bridge::HostVm>,
+    uploads: [u64; 3],
     /// The GPU's busy time since the start, summed from [`GPU_NS`] (which
     /// the frame line resets), and what that showed at the frame before.
     gpu_all: u64,
@@ -1100,6 +1123,8 @@ impl Metal {
                 let gpu = GPU_NS.load(Ordering::Relaxed);
                 p.gpu_all += if gpu >= p.gpu_seen { gpu - p.gpu_seen } else { gpu };
                 p.gpu_seen = gpu;
+                let uploads = queue::upload_split();
+                let vm = self.host_vm();
                 let clocks = [
                     crate::watch::guard_waited_us() * 1000,
                     SUBMIT_ALL_NS.load(Ordering::Relaxed),
@@ -1123,9 +1148,34 @@ impl Metal {
                         new_wraps = wraps as i64 - p.before.1 as i64,
                         "metal hitch: a frame longer than WINMAC_METAL_HITCH_MS"
                     );
+                    // What the host was doing in it: paging (pages read back in from disk or the compressor,
+                    // written out, faults), memory left, and this process's footprint; and where the uploads' time went.
+                    let up = |i: usize| uploads[i].saturating_sub(p.uploads[i]);
+                    if let (Some(a), Some(b)) = (vm, p.vm) {
+                        let mib = |bytes: u64| bytes as f64 / 1048576.0;
+                        tracing::info!(
+                            frame,
+                            pageins = a.pageins.saturating_sub(b.pageins),
+                            pageouts = a.pageouts.saturating_sub(b.pageouts),
+                            faults = a.faults.saturating_sub(b.faults),
+                            swapins = a.swapins.saturating_sub(b.swapins),
+                            swapouts = a.swapouts.saturating_sub(b.swapouts),
+                            compressions = a.compressions.saturating_sub(b.compressions),
+                            decompressions = a.decompressions.saturating_sub(b.decompressions),
+                            free_mib = format_args!("{:.0}", mib(a.free_bytes)),
+                            footprint_mib = format_args!("{:.0}", mib(a.footprint)),
+                            footprint_change_mib = format_args!("{:.0}", mib(a.footprint) - mib(b.footprint)),
+                            upload_full_ms = format_args!("{:.1}", up(0) as f64 / 1e6),
+                            upload_untried_ms = format_args!("{:.1}", up(1) as f64 / 1e6),
+                            upload_staging_chunks = up(2),
+                            "metal hitch host: memory, paging and uploads in that frame"
+                        );
+                    }
                 }
                 p.before = (made, wraps);
                 p.clocks = clocks;
+                p.uploads = uploads;
+                p.vm = vm;
             }
         }
         if args.ok != 0 {

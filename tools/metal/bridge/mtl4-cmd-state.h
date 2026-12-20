@@ -766,7 +766,7 @@ static void mtl4_gt_account_and_release(id h, const struct gt_rec *rec, int n) A
         id<MTL4CounterHeap> ch = (id<MTL4CounterHeap>)h;
         NSData *data = [ch resolveCounterRange:NSMakeRange(0, (NSUInteger)(2 * n))];
         if (data && data.length >= (NSUInteger)(16 * n)) {
-            gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 1);
+            gt_account_timestamps((const uint64_t *)data.bytes, NULL, rec, n, 1);
         }
     }
     mtl4_gt_release(h);

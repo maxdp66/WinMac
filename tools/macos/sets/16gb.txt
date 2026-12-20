@@ -41,3 +41,7 @@ WINMAC_SPILL_SHADERS=1
 # away. At 320 MiB 53-71 % were found, at the same frame rate (interleaved runs: 14.1 / 15.1 against 14.8 / 13.7
 # fps) and the same peak device memory (11.5 GiB).
 WINMAC_KEPT_MIPS_MB=320
+# A line for every frame over 500 ms, with what the Mac was doing in it (pages read back in, memory left, the process's
+# footprint) and where the uploads' time went, and the frame counts every 5 s. Cheap, so it stays on: the next stall of a
+# play log can be read against it. A larger or smaller number, or 0 for none, in the environment wins.
+WINMAC_METAL_HITCH_MS=500

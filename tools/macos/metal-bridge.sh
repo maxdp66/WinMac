@@ -350,6 +350,7 @@ static void say_memory(const char *when)
     }
 }
 
+#include "gpu-diag.h"
 // WINMAC_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
 static _Atomic u64 rs_ns[4], rs_n[4];
 static int ct_on(void)
@@ -2309,6 +2310,7 @@ static BOOL fg_drawable_fallback(void)
 static void mfx_prewarm(void);
 static NTSTATUS present(void *p)
 {
+    fc_present();
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
@@ -3777,6 +3779,12 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
+        if (gtn_on()) {
+            char nm[72];
+            gtn_dxil_name((const void *)(uintptr_t)a->dxil, a->len, nm, sizeof nm);
+            gtn_set(a->handle, nm);
+            if (nm[0]) fprintf(stderr, "winmac_metal: compute pipeline %#llx is %s\n", a->handle, nm);
+        }
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
         const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                              a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
@@ -4221,6 +4229,14 @@ static NTSTATUS make_graphics(void *p)
                 }
             }
             a->handle = hand_out(pipeline);
+            if (gtn_on()) {
+                char vn[72], pn[72], both[150];
+                gtn_dxil_name((const void *)(uintptr_t)a->first, a->first_len, vn, sizeof vn);
+                gtn_dxil_name((const void *)(uintptr_t)a->fragment, a->fragment_len, pn, sizeof pn);
+                snprintf(both, sizeof both, "%s / %s", vn[0] ? vn : "?", pn[0] ? pn : "-");
+                gtn_set(a->handle, both);
+                fprintf(stderr, "winmac_metal: render pipeline %#llx is %s (kind %llu)\n", a->handle, both, a->kind);
+            }
             a->ok = 1;
         }
     return 0;
@@ -5863,8 +5879,12 @@ static struct {
     struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
     // Compute encoders summed by their first pipeline: encoders, dispatches, those with more than one pipeline, ms.
     struct { u64 pipe, enc, calls, mixed; double ms; uint32_t gx, gy, gz, tx, ty, tz; } pp[2048];
+    // Render passes summed by their first pipeline (WINMAC_METAL_GPU_TIMES): passes, draws, total ms, and the vertex and
+    // fragment parts of those passes that had stage samples. Totals of the staged passes: count, vertex ms, fragment ms.
+    struct { u64 pipe, passes, draws, staged; double ms, vms, fms; uint32_t w, h, pipes; } rp[512];
+    u64 staged, staged_all; double staged_v, staged_f, staged_total;
 } gt;
-static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, int n, int raw_ticks)
+static void gt_account_timestamps(const uint64_t *t, const uint64_t *t2, const struct gt_rec *rec, int n, int raw_ticks)
 {
     if (!t || n <= 0) return;
     MTLTimestamp cpu = 0, gpu = 0;
@@ -5925,6 +5945,24 @@ static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, i
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
             if (k == 1) {
+                // With stage samples (t2: the vertex stage's end and the fragment stage's start): the vertex and fragment parts.
+                double vms = -1, fms = -1;
+                if (t2) {
+                    uint64_t ve = t2[2 * i], fs = t2[2 * i + 1];
+                    if (ve && ve != ~0ull && ve >= a && ve <= b) vms = (double)(ve - a) * ns_per_tick / 1e6;
+                    if (fs && fs != ~0ull && fs >= a && fs <= b) fms = (double)(b - fs) * ns_per_tick / 1e6;
+                    gt.staged_all++;
+                    if (vms >= 0 && fms >= 0) { gt.staged++; gt.staged_v += vms; gt.staged_f += fms; gt.staged_total += ms; }
+                }
+                int rb = -1;
+                for (unsigned j = 0, at = (unsigned)((rec[i].pipe >> 4) * 0x9E3779B1u) & 511; j < 512; j++, at = (at + 1) & 511)
+                    if (!gt.rp[at].passes || gt.rp[at].pipe == rec[i].pipe) { rb = (int)at; break; }
+                if (rb >= 0) {
+                    if (!gt.rp[rb].passes) { gt.rp[rb].pipe = rec[i].pipe; gt.rp[rb].w = rec[i].w; gt.rp[rb].h = rec[i].h; }
+                    gt.rp[rb].passes++; gt.rp[rb].draws += rec[i].calls; gt.rp[rb].ms += ms;
+                    if (rec[i].pipes > 1) gt.rp[rb].pipes++;
+                    if (vms >= 0 && fms >= 0) { gt.rp[rb].staged++; gt.rp[rb].vms += vms; gt.rp[rb].fms += fms; }
+                }
                 int b = -1;
                 for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
                 if (b < 0) for (int j = 0; j < 12; j++) if (!gt.sz[j].passes) { b = j; gt.sz[j].w = rec[i].w; gt.sz[j].h = rec[i].h; break; }
@@ -5958,8 +5996,9 @@ static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, i
             for (int j = 0; j < 5; j++) {
                 const struct gt_rec *r = &gt.top[j];
                 if (gt.top_ms[j] <= 0) continue;
-                if (r->kind == 0) fprintf(stderr, "winmac_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u, first pipeline %#llx\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz, r->pipe);
-                else fprintf(stderr, "winmac_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
+                char nm[150]; gtn_get(r->pipe, nm, sizeof nm);
+                if (r->kind == 0) fprintf(stderr, "winmac_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u, first pipeline %#llx%s%s\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz, r->pipe, nm[0] ? " " : "", nm);
+                else fprintf(stderr, "winmac_metal:   %6.2f ms render %ux%u, %u draws, first pipeline %#llx %s\n", gt.top_ms[j], r->w, r->h, r->calls, r->pipe, nm);
             }
         }
         if (gt.last_ns) {
@@ -5967,6 +6006,27 @@ static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, i
             for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
                 n += snprintf(line + n, sizeof line - n, " %ux%u %llu passes %llu draws %.0f ms;", gt.sz[j].w, gt.sz[j].h, gt.sz[j].passes, gt.sz[j].draws, gt.sz[j].ms);
             fprintf(stderr, "%s\n", line);
+        }
+        if (gt.last_ns) {
+            // Where a pass's time goes (WINMAC_METAL_GPU_STAGES, on unless =0): the vertex stage and the fragment stage, of
+            // the passes that had both samples. The two can add up to less than the pass: the rest is between them.
+            u64 fr = atomic_load(&fc_frames);
+            if (gt.staged_all)
+                fprintf(stderr, "winmac_metal: render stage split (5 s): %llu of %llu passes sampled, %.0f of their %.0f ms were vertex, %.0f fragment\n",
+                        gt.staged, gt.staged_all, gt.staged_v, gt.staged_total, gt.staged_f);
+            if (fr) fprintf(stderr, "winmac_metal: gpu per frame (5 s, %llu frames): compute %.1f ms render %.1f ms\n", fr, gt.ms[0] / (double)fr, gt.ms[1] / (double)fr);
+            static int rp_rows = 0;
+            if (!rp_rows) { const char *v = getenv("WINMAC_METAL_GPU_TIMES_ROWS"); rp_rows = v && atoi(v) > 0 ? atoi(v) : 12; }
+            for (int shown = 0; shown < rp_rows; shown++) {
+                int best = -1;
+                for (int j = 0; j < 512; j++) if (gt.rp[j].passes && (best < 0 || gt.rp[j].ms > gt.rp[best].ms)) best = j;
+                if (best < 0 || gt.rp[best].ms <= 0) break;
+                char nm[150]; gtn_get(gt.rp[best].pipe, nm, sizeof nm);
+                fprintf(stderr, "winmac_metal:   by render program %#llx: %.1f ms in %llu passes (vertex %.1f fragment %.1f over %llu sampled), %llu draws, %llu with other pipelines too, first %ux%u %s\n",
+                        gt.rp[best].pipe, gt.rp[best].ms, gt.rp[best].passes, gt.rp[best].vms, gt.rp[best].fms, gt.rp[best].staged, gt.rp[best].draws,
+                        (unsigned long long)gt.rp[best].pipes, gt.rp[best].w, gt.rp[best].h, nm);
+                gt.rp[best].ms = 0; gt.rp[best].passes = 0;
+            }
         }
         if (gt.last_ns) {
             // The forty first pipelines whose encoders took most, for telling which programs the compute time is
@@ -5980,21 +6040,33 @@ static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, i
                 fprintf(stderr, "winmac_metal:   by pipeline %#llx: %.*f ms in %llu encoders (%llu with other pipelines too), %llu dispatches, first %ux%ux%u groups of %ux%ux%u\n",
                         gt.pp[best].pipe, gt_rows == 40 ? 0 : 1, gt.pp[best].ms, gt.pp[best].enc, gt.pp[best].mixed, gt.pp[best].calls,
                         gt.pp[best].gx, gt.pp[best].gy, gt.pp[best].gz, gt.pp[best].tx, gt.pp[best].ty, gt.pp[best].tz);
+                { char nm[150]; gtn_get(gt.pp[best].pipe, nm, sizeof nm); if (nm[0]) fprintf(stderr, "winmac_metal:     = %s\n", nm); }
                 gt.pp[best].ms = 0;
             }
         }
         memset(gt.pp, 0, sizeof gt.pp);
         memset(gt.sz, 0, sizeof gt.sz);
+        memset(gt.rp, 0, sizeof gt.rp); gt.staged = gt.staged_all = 0; gt.staged_v = gt.staged_f = gt.staged_total = 0;
         memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
     }
     os_unfair_lock_unlock(&gt_lock);
 }
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n, int staged)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
     if (!data || data.length < 16 * (NSUInteger)n) return;
-    gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 0);
+    // The stage samples of the render passes (the vertex stage's end, the fragment stage's start) follow the first 2 * GT_MAX.
+    NSData *stage = staged ? [sb resolveCounterRange:NSMakeRange(2 * GT_MAX, 2 * (NSUInteger)n)] : nil;
+    if (stage && stage.length < 16 * (NSUInteger)n) stage = nil;
+    gt_account_timestamps((const uint64_t *)data.bytes, stage ? (const uint64_t *)stage.bytes : NULL, rec, n, 0);
+}
+// WINMAC_METAL_GPU_STAGES=0: no stage samples (the sample buffer holds 2 per encoder, as before).
+static int gt_stages_wanted(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_GPU_STAGES"); on = !(e && !strcmp(e, "0")); }
+    return on;
 }
 
 static int bindings_enabled(void)
@@ -6075,6 +6147,8 @@ static NTSTATUS submit(void *p)
         struct gt_rec gt_rec[GT_MAX];
         int gt_n = 0;
         struct gt_rec *gt_cur = NULL;
+        int gt_stage = 0;
+        uint32_t fc_l[FC_N] = {0};
         uint32_t gt_pre[3] = {0, 0, 0}; u64 gt_pre_bytes = 0;
 #define GT_PRE() do { gt_cur->pre_copies = gt_pre[0]; gt_cur->pre_fills = gt_pre[1]; gt_cur->pre_tex = gt_pre[2]; gt_cur->pre_bytes = gt_pre_bytes; \
                       gt_pre[0] = gt_pre[1] = gt_pre[2] = 0; gt_pre_bytes = 0; } while (0)
@@ -6083,7 +6157,14 @@ static NTSTATUS submit(void *p)
             sd.counterSet = gt_set;
             sd.storageMode = MTLStorageModeShared;
             sd.sampleCount = 2 * GT_MAX;
-            gt_sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
+            // Twice the samples for the stage split of render passes, when the device gives a buffer that size.
+            if (gt_stages_wanted()) {
+                sd.sampleCount = 4 * GT_MAX;
+                gt_sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
+                gt_stage = gt_sb != nil;
+                sd.sampleCount = 2 * GT_MAX;
+            }
+            if (!gt_sb) gt_sb = [device newCounterSampleBufferWithDescriptor:sd error:nil];
         }
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -6189,7 +6270,7 @@ static NTSTATUS submit(void *p)
 #define FLUSH_COMPUTE_BARRIER() do { if (compute_need_barrier) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; if (profile_cpu) atomic_fetch_add(&bar_sent, 1); compute_need_barrier = 0; compute_dirty = 0; } } while (0)
 #define FLUSH_RENDER_BARRIER() do { if (render_need_barrier) { [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:ALL_RENDER beforeStages:ALL_RENDER]; render_need_barrier = 0; render_dirty = 0; } } while (0)
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
-        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; fc_l[FC_ENC_COMPUTE]++; if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -6205,7 +6286,7 @@ static NTSTATUS submit(void *p)
             ENC_NOTED(compute, 'C') \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            blit = [commands blitCommandEncoder]; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
+            blit = [commands blitCommandEncoder]; fc_l[FC_ENC_BLIT]++; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
             ENC_LABEL(blit, 'B') \
             [blit waitForFence:fence]; }
 #define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; }
@@ -6412,6 +6493,10 @@ static NTSTATUS submit(void *p)
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
                 else { adj = 0; adj_bar = 0; }
             }
+            if (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY) fc_l[FC_DRAW]++;
+            else if (kind == K_DISPATCH) fc_l[FC_DISPATCH]++;
+            else if (kind == K_INDIRECT) fc_l[FC_INDIRECT]++;
+            else if (kind == K_BARRIER) fc_l[FC_BARRIER]++;
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
@@ -7521,12 +7606,17 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].sampleBuffer = gt_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = 2 * gt_n;
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * gt_n + 1;
+                    if (gt_stage) {
+                        pass.sampleBufferAttachments[0].endOfVertexSampleIndex = 2 * GT_MAX + 2 * gt_n;
+                        pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = 2 * GT_MAX + 2 * gt_n + 1;
+                    }
                     gt_cur = &gt_rec[gt_n++]; memset(gt_cur, 0, sizeof *gt_cur); GT_PRE();
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
                 } else {
                     gt_cur = NULL;
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
+                fc_l[FC_ENC_RENDER]++;
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
@@ -7550,6 +7640,10 @@ static NTSTATUS submit(void *p)
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
                 fp_rp = o[0];
+                if (gt_cur && gt_cur->kind == 1) {
+                    if (!gt_cur->pipes) { gt_cur->pipe = o[0]; gt_cur->pipes = 1; gt_cur->last_pipe = o[0]; }
+                    else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
+                }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 if (fg_pass_desc) {
@@ -8303,6 +8397,8 @@ static NTSTATUS submit(void *p)
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rt_scratch_serial_slot) *rt_scratch_serial_slot = serial;
         [commands encodeSignalEvent:event value:serial];
+        fc_l[FC_SUBMIT] = 1;
+        if (fc_on()) for (int q = 0; q < FC_N; q++) if (fc_l[q]) atomic_fetch_add_explicit(&fc_total[q], fc_l[q], memory_order_relaxed);
         struct gt_rec *gt_copy = NULL;
         if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
         int gt_count = gt_n;
@@ -8328,7 +8424,7 @@ static NTSTATUS submit(void *p)
             (void)rt_scratch;
             (void)cb_retain;
             if (gt_copy) {
-                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count);
+                if (done.status == MTLCommandBufferStatusCompleted) gt_account(gt_sb, gt_copy, gt_count, gt_stage);
                 free(gt_copy);
             }
             if (done.status == MTLCommandBufferStatusError && error_word) {

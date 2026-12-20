@@ -791,6 +791,21 @@ static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 /// The same, never reset: for a long frame's line (`WINMAC_METAL_HITCH_MS`).
 static UPLOAD_ALL_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Never reset, for a long frame's line (`WINMAC_METAL_HITCH_MS`): the time of [`upload_viewed`]'s once-a-frame refresh
+/// and of its later checks for textures not yet tried (ns), and the staging chunks it queued.
+static UPLOAD_ALL_FULL_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_ALL_UNTRIED_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_ALL_CHUNKS: AtomicU64 = AtomicU64::new(0);
+
+/// [`UPLOAD_ALL_FULL_NS`], [`UPLOAD_ALL_UNTRIED_NS`] and [`UPLOAD_ALL_CHUNKS`].
+pub(crate) fn upload_split() -> [u64; 3] {
+    [
+        UPLOAD_ALL_FULL_NS.load(Ordering::Relaxed),
+        UPLOAD_ALL_UNTRIED_NS.load(Ordering::Relaxed),
+        UPLOAD_ALL_CHUNKS.load(Ordering::Relaxed),
+    ]
+}
+
 /// [`UPLOAD_ALL_NS`].
 pub(crate) fn upload_all_ns() -> u64 {
     UPLOAD_ALL_NS.load(Ordering::Relaxed)
@@ -850,6 +865,9 @@ fn upload_viewed() {
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     UPLOAD_ALL_NS.fetch_add(elapsed, Ordering::Relaxed);
+    let split = if full { &UPLOAD_ALL_FULL_NS } else { &UPLOAD_ALL_UNTRIED_NS };
+    split.fetch_add(elapsed, Ordering::Relaxed);
+    UPLOAD_ALL_CHUNKS.fetch_add(staging.len() as u64, Ordering::Relaxed);
     if stats_timing_on() {
         if full {
             UPLOAD_FULL_NS.fetch_add(elapsed, Ordering::Relaxed);

@@ -209,10 +209,28 @@ static NTSTATUS vm_detach(void *p)
 
 // 28: macOS host memory counters via sysctlbyname (hw.memsize, kern.memorystatus_level,
 // vm.compressor_bytes_used, vm.swapusage).
-struct host_memory_args { u64 ok, total, level, has_compressor, compressor, has_swap, swap; };
+// Past those: vm_only in (the paging counters only, no sysctls), then out: the host's paging counters
+// (host_statistics64) and this process's footprint, for the long frame's line (WINMAC_METAL_HITCH_MS).
+struct host_memory_args { u64 ok, total, level, has_compressor, compressor, has_swap, swap,
+                          vm_only, has_vm, free_pages, pageins, pageouts, faults, swapins, swapouts, compressions, decompressions, page_size, footprint; };
 static NTSTATUS host_memory(void *p)
 {
     struct host_memory_args *a = p;
+    {
+        vm_statistics64_data_t vs;
+        mach_msg_type_number_t vc = HOST_VM_INFO64_COUNT;
+        task_vm_info_data_t ti;
+        mach_msg_type_number_t tc = TASK_VM_INFO_COUNT;
+        a->has_vm = 0;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &vc) == KERN_SUCCESS) {
+            a->has_vm = 1;
+            a->free_pages = vs.free_count; a->pageins = vs.pageins; a->pageouts = vs.pageouts; a->faults = vs.faults;
+            a->swapins = vs.swapins; a->swapouts = vs.swapouts; a->compressions = vs.compressions; a->decompressions = vs.decompressions;
+            a->page_size = (u64)vm_kernel_page_size;
+            a->footprint = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &tc) == KERN_SUCCESS ? ti.phys_footprint : 0;
+        }
+        if (a->vm_only) return 0;
+    }
     u64 total = 0, comp = 0;
     uint32_t level = 0;
     struct xsw_usage xsu;
