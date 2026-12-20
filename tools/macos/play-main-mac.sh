@@ -300,7 +300,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # nearest even and keeps denormals. Measured on Apple family 10 only (24 GB M5 Pro, 18 Dec 2026, facing a crowd,
   # per-program GPU timing): the title's matrix-multiply programs 2.19 -> 0.46 ms a frame, all its compute-graph
   # programs 3.41 -> 1.69 ms, no GPU error, the picture as before. On by default on every family since 20 Dec 2026
-  # (families 7 to 9 not measured). The first launch with it translates every shader again. 0 turns it off.
+  # (families 7 to 9 not timed; bit-exact on an M1 Pro, family 7, by tools/metal/msc-probes/f16-rne.sh). The first
+  # launch with it translates every shader again. 0 turns it off.
   d WINMAC_NATIVE_F16 1
   # The performance switches of the m4max-seriesx set (#381), on by default on every Apple family since 20 Dec 2026.
   # Measured on Apple family 10 (24 GB M5 Pro, hardware rays, FSR 4, 1920x1080 Balanced, frame generation off, uncapped:

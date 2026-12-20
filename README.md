@@ -225,7 +225,7 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 
 - M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
-- Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
+- Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`, then `WINMAC_FAST_MINMAX=0`, then `WINMAC_NATIVE_F16=0` (bit-exact on an M1 Pro by its probe, so the least likely).
 
 ### The game closes at the start on M1 and M2 (v0.1.10)
 
