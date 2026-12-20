@@ -2751,7 +2751,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             mfx_temporal.reset = (reset || just_created) ? YES : NO;
                             mfx_temporal.fence = nil; // Ordering handled by mtl4_xev shared event.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
-                            if (residency && detach_on()) [mfx_cb useResidencySet:residency];
                             mtl4_sync_to_m3(mfx_cb);
                             int encoded_fsr4 = 0;
 #ifdef WINMAC_HAVE_FSR4
@@ -2989,7 +2988,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = nil;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
-                            if (residency && detach_on()) [mfx_cb useResidencySet:residency];
                             mtl4_sync_to_m3(mfx_cb);
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
                             mfx_spatial.colorTexture = nil; mfx_spatial.outputTexture = nil;

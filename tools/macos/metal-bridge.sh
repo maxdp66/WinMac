@@ -2565,7 +2565,6 @@ static NTSTATUS present(void *p)
                                 float fov_d = (clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
-                                if (residency && detach_on()) [cb_interp useResidencySet:residency];
                                 mtl4_sync_to_m3(cb_interp);
                                 if (!split) {
                                     id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
@@ -2804,7 +2803,6 @@ static NTSTATUS present(void *p)
             fg_need_reset = 1;
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
-        if (residency && detach_on()) [commands useResidencySet:residency];
         mtl4_sync_to_m3(commands);
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
@@ -6105,7 +6103,6 @@ static NTSTATUS submit(void *p)
         } else {
             commands = [queue commandBufferWithUnretainedReferences];
         }
-        if (residency && detach_on()) [commands useResidencySet:residency];
 #define ENC_LABEL(e, letter) if (enc_notes) { (e).label = [NSString stringWithFormat:@"%c%llu k%llu", letter, at, kind]; }
 #define ENC_NOTED(e, letter) if (enc_notes) { ENC_LABEL(e, letter) enc_note = [NSMutableString new]; enc_notes[(e).label] = enc_note; }
         id<MTLCounterSampleBuffer> gt_sb = nil;
@@ -6311,7 +6308,6 @@ static NTSTATUS submit(void *p)
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
             commit_timed(_pre_cb); \
             commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences]; \
-            if (residency && detach_on()) [commands useResidencySet:residency]; \
         } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -6958,7 +6954,6 @@ static NTSTATUS submit(void *p)
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
-                            if (residency && detach_on()) [mfx_cb useResidencySet:residency];
                             int encoded_fsr4 = 0;
 #ifdef WINMAC_HAVE_FSR4
                             static u64 previous;
@@ -7163,7 +7158,6 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
-                            if (residency && detach_on()) [mfx_cb useResidencySet:residency];
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
                             mfx_spatial.colorTexture = nil; mfx_spatial.outputTexture = nil;
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
