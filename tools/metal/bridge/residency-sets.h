@@ -1,4 +1,5 @@
 #pragma once
+#include "residency-defer.h"
 // Opt-in multi-MTLResidencySet partitioning (WINMAC_METAL_RESIDENCY_PARTITION=1).
 // When off (default), uses a single residency set (res_buckets[0], aliased by `residency`)
 // with behavior identical to the legacy single-set path.
@@ -58,8 +59,8 @@ static void res_bucket_drain_locked(struct res_bucket *b)
     b->pend_add = nil;
     b->pend_remove = nil;
     os_unfair_lock_unlock(&b->pend_lock);
-    for (id<MTLAllocation> a in removes) [b->set removeAllocation:a];
-    for (id<MTLAllocation> a in adds) [b->set addAllocation:a];
+    residency_batch_remove(b->set, removes);
+    residency_batch_add(b->set, adds);
     if (adds.count || removes.count) atomic_store_explicit(&b->dirty, 1, memory_order_release);
     if (commit_lines_on()) {
         drained_adds += adds.count;
@@ -94,7 +95,8 @@ static void keep_resident_all(void)
     }
 }
 
-static void residency_commit_dirty(const char *where)
+// keep: ask a committed set to be resident (WINMAC_METAL_RESIDENCY_KEEP / DETACH); resident() asks for every set itself.
+static void residency_commit_dirty_keep(const char *where, int keep)
 {
     int n = res_bucket_count();
     int use_q = res_queue_on();
@@ -115,7 +117,7 @@ static void residency_commit_dirty(const char *where)
             u64 rc0 = (where && ct_on()) ? now_ns() : 0;
             u64 began = where ? commit_begin() : 0;
             pace_residency(b->set);
-            if (keep_ms() || detach_on()) keep_resident_set(b->set);
+            if (keep && (keep_ms() || detach_on())) keep_resident_set(b->set);
             atomic_store_explicit(&b->dirty, 0, memory_order_release);
             atomic_fetch_add_explicit(&b->commits, 1, memory_order_relaxed);
             if (rc0) {
@@ -127,6 +129,11 @@ static void residency_commit_dirty(const char *where)
         }
         os_unfair_lock_unlock(&b->lock);
     }
+}
+
+static void residency_commit_dirty(const char *where)
+{
+    residency_commit_dirty_keep(where, 1);
 }
 
 static void residency_totals(u64 *out_bytes, u64 *out_count)

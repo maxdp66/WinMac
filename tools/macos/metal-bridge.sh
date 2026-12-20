@@ -493,7 +493,6 @@ static void commit_took(u64 began, const char *where)
                 drained_adds, drained_bytes / 1048576.0, drained_removes, (unsigned long)residency.allocationCount);
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
-#include "residency-defer.h"
 #include "residency-sets.h"
 
 static int mtl4_cmd_active(void);
@@ -2901,7 +2900,7 @@ static NTSTATUS resident(void *p)
     @autoreleasepool {
         if (!a->handle) return 0;
         make_resident((id<MTLAllocation>)OBJ(a->handle));
-        residency_commit_dirty("resident");
+        residency_commit_dirty_keep("resident", 0);
         // Attached to the queue or not: what is in flight was prepared before this buffer was in the set.
         keep_resident_all();
     }

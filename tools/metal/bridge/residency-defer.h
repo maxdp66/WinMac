@@ -1,3 +1,4 @@
+#pragma once
 // Chunked Metal residency set updates and GPU-completion-deferred unresiding
 // for allocations replaced while in-flight command buffers may still reference them.
 
