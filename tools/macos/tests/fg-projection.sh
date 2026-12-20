@@ -106,6 +106,21 @@ int main(void)
                 assert(toggle.ok && !toggle.value);
                 puts("Live FG switch and projection guard passed");
             }
+            if ([MTLFXFrameInterpolatorDescriptor supportsDevice:device]) {
+                gpu_family = winmac_family(device);
+                assert(fg_min_fps() == (gpu_family < 1010 ? 18.0 : 0.0));
+                // The settings menu wins over a pause by the low-rate gate.
+                fg_rate.cut = 1;
+                fg_rate_paused = 1;
+                mfx_fg_enabled = 0;
+                struct panel_args on = {.op = 2, .slot = 0, .value = 1};
+                panel(&on);
+                assert(on.ok && on.value && mfx_fg_enabled && !fg_rate_paused && !fg_rate.cut);
+                on.value = 0;
+                panel(&on);
+                assert(!on.value && !mfx_fg_enabled);
+                puts("Low-rate gate and the settings menu passed");
+            }
         }
     }
 #endif

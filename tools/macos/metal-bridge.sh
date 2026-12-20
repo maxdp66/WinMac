@@ -675,7 +675,9 @@ static NTSTATUS init(void *p)
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
                 const char *budget = getenv("WINMAC_FRAME_BUDGET");
                 fg_project_adaptive = budget && !strcmp(budget, "adaptive");
-                fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family == 1010;
+                const char *wide = getenv("WINMAC_METALFX_FG_PROJECT_ANY_GPU");
+                fg_project_wide = wide && !strcmp(wide, "1");
+                fg_project_enabled = opt && !strcmp(opt, "1") && (gpu_family == 1010 || fg_project_wide);
                 fg_ui_split_enabled = fg_ui_split_env(fg_project_enabled, getenv("WINMAC_METALFX_FG_UI_SPLIT"));
             }
 #endif
@@ -1375,6 +1377,8 @@ static int fg_hitch_skip_on(void)
     return v;
 }
 
+#include "fg-rate-gate.h"
+
 // Gated by `clean`, the switch above. There is no explicit interpolate command; only the interpolation at the
 // present.
 // Combined single-pass compute pipeline for MetalFX Frame Interpolation:
@@ -1694,6 +1698,8 @@ static NTSTATUS panel(void *p)
             mfx_fg_init();
             int want = a->value == 2 ? mfx_fg_env : a->value != 0;
             pthread_mutex_lock(&submit_lock);
+            fg_rate_paused = 0;
+            fg_rate = (FGRate){0};
             int was = mfx_fg_enabled;
             mfx_fg_enabled = want && mfx_fg_ok;
             if (was != mfx_fg_enabled) {
@@ -2324,6 +2330,7 @@ static NTSTATUS present(void *p)
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
+        if (a->texture) fg_rate_gate();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))

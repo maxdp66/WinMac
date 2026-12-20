@@ -19,6 +19,9 @@ enum { W = 1920, H = 1080, IW = 960, IH = 544 };
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
 #elif defined(QUALITY)
 enum { W = 1920, H = 1080, IW = 1280, IH = 720 };
+#elif defined(HD720)
+// Balanced render at a 1280x720 output (WINMAC_METALFX_FG_PROJECT_ANY_GPU=1).
+enum { W = 1280, H = 720, IW = 736, IH = 416 };
 #else
 enum { W = 2560, H = 1440, IW = 1280, IH = 720 };
 #endif
@@ -132,8 +135,11 @@ static void init(void)
         W, H, MTLPixelFormatRGBA8Unorm,
         fx.outputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite);
     check(!fg_project_size(960, 544, 1920, 1080), "adaptive grid off by default");
+    check(!fg_project_size(736, 416, 1280, 720), "1280x720 output off by default");
 #if defined(ADAPTIVE)
     fg_project_adaptive = YES;
+#elif defined(HD720)
+    fg_project_wide = YES;
 #endif
     check(fg_project_init(gpu, tex[0], tex[1]), "MSL compilation");
     printf("GPU=%s validation=%d image=%ux%u motion=%ux%u\n", gpu.name.UTF8String, validation, W, H, IW, IH);
