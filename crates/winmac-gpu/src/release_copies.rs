@@ -295,6 +295,57 @@ mod imp {
             })
         }
 
+        /// What macOS has wired, and what it lets the GPU wire, in bytes.
+        #[derive(Clone, Copy, Debug, Default)]
+        pub(crate) struct Wired {
+            /// `vm.page_wired_count` pages of `vm.pagesize`.
+            pub(crate) wired: u64,
+            /// `iogpu.wired_limit_mb`; 0: macOS's own (none named).
+            pub(crate) limit: u64,
+            /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical; 0 unread.
+            pub(crate) pressure: u32,
+        }
+
+        /// macOS's wired count and pressure level now; `None` where they
+        /// cannot be read (only the title's x86-64 code under Rosetta reads them).
+        pub(crate) fn wired() -> Option<Wired> {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use std::sync::OnceLock;
+                struct Mibs {
+                    wired: Vec<i32>,
+                    page: Vec<i32>,
+                    limit: Option<Vec<i32>>,
+                    pressure: Option<Vec<i32>>,
+                }
+                static MIBS: OnceLock<Option<Mibs>> = OnceLock::new();
+                let mibs = MIBS
+                    .get_or_init(|| {
+                        if !crate::watch::rosetta() {
+                            return None;
+                        }
+                        Some(Mibs {
+                            wired: mib(c"vm.page_wired_count")?,
+                            page: mib(c"vm.pagesize")?,
+                            limit: mib(c"iogpu.wired_limit_mb"),
+                            pressure: mib(c"kern.memorystatus_vm_pressure_level"),
+                        })
+                    })
+                    .as_ref()?;
+                let pages = u64::from(value::<u32>(&mibs.wired)?);
+                let page = u64::from(value::<u32>(&mibs.page)?);
+                Some(Wired {
+                    wired: pages * page,
+                    limit: mibs.limit.as_deref().and_then(value::<u32>).map_or(0, |mb| u64::from(mb) << 20),
+                    pressure: mibs.pressure.as_deref().and_then(value::<u32>).unwrap_or(0),
+                })
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                None
+            }
+        }
+
         #[cfg(target_arch = "x86_64")]
         const CTL_VM: i32 = 2;
         #[cfg(target_arch = "x86_64")]

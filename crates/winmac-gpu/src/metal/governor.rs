@@ -45,6 +45,27 @@
 //! the placement of copies in the PC's memory, which have no counterpart
 //! on this line.
 //!
+//! **macOS's own memory** (`WINMAC_METAL_HOST_PRESSURE=1`, with the governor,
+//! on in the 16gb set): the device's working set is not what runs out on a
+//! 16 GB Mac. macOS sat at pressure warning for a whole session while the use
+//! stood under the target and nothing was let go. With it, every
+//! [`HOST_EVERY`] frames macOS's count of available memory
+//! (`kern.memorystatus_level` of `hw.memsize`) and, under Rosetta, its
+//! pressure level are read; below a low mark (5/32 of the memory, 2.5 GiB on
+//! 16 GB; `WINMAC_METAL_HOST_LOW_GB`) or at warning, the bytes up to a free
+//! mark (the low one and 1 GiB; `WINMAC_METAL_HOST_FREE_GB`) count as past
+//! the target ([`host_excess`]), at least 256 MiB at warning and 1 GiB at
+//! critical, until that much is free and the warning gone. Everything that
+//! gives for the target gives for it: unused textures, kept mip levels,
+//! staging pools, empty heaps and the title's stream budget.
+//!
+//! **What is wired** (`WINMAC_METAL_GOVERNOR_WIRED=1`, off unless set, and
+//! only where macOS's wired count can be read, the title's code under
+//! Rosetta): the use is the residency set's bytes (what the GPU has wired)
+//! instead of what the device has allocated, and the budget is no more than
+//! the GPU's wired limit (`iogpu.wired_limit_mb`, else the working set) less
+//! what else macOS has wired. Allocated bytes stay in the line.
+//!
 //! `WINMAC_METAL_GOVERNOR_GB=<GiB>` names a lower budget for the run:
 //! the lower of it and the system's holds. For a
 //! run that is to behave as a Mac with less memory.
@@ -74,6 +95,11 @@ const RESET_ROOM: u64 = 1536 << 20;
 const EVICT_EVERY: u64 = 5;
 /// How often the line is said.
 const LINE_EVERY: Duration = Duration::from_secs(60);
+/// macOS's memory is read every so many frames (`WINMAC_METAL_HOST_PRESSURE`).
+const HOST_EVERY: u64 = 30;
+/// What counts as past the target at least at macOS's pressure warning, and at critical.
+const HOST_WARN_LEAST: u64 = 256 << 20;
+const HOST_CRITICAL_LEAST: u64 = 1 << 30;
 
 /// The device's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +134,22 @@ impl Figures {
     pub(crate) fn room(&self) -> u64 {
         self.target().saturating_sub(self.used)
     }
+
+    /// With the budget no more than `wired` bytes (0: no such limit).
+    fn wired_at_most(mut self, wired: u64) -> Figures {
+        if wired != 0 {
+            self.budget = self.budget.min(wired);
+        }
+        self
+    }
+}
+
+/// `WINMAC_METAL_GOVERNOR_WIRED`: the budget the GPU's wired `limit` (0:
+/// the device's working set, `system`) leaves with macOS's `wired` bytes,
+/// of which `resident` are the residency set's.
+fn wired_budget(system: u64, limit: u64, wired: u64, resident: u64) -> u64 {
+    let limit = if limit == 0 { system } else { limit };
+    limit.saturating_sub(wired.saturating_sub(resident)).max(1)
 }
 
 /// A number of the environment's in a unit of `unit` bytes (`"12.5"` GiB,
@@ -136,6 +178,132 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// `WINMAC_METAL_HOST_PRESSURE=1` with the governor (read once, and said).
+fn host_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && crate::switch::on("WINMAC_METAL_HOST_PRESSURE");
+        if on {
+            tracing::info!(
+                "WINMAC_METAL_HOST_PRESSURE: macOS's available memory and pressure level count for the governor's target"
+            );
+        }
+        on
+    })
+}
+
+/// `WINMAC_METAL_GOVERNOR_WIRED=1` with the governor (read once, and said).
+fn wired_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && crate::switch::on("WINMAC_METAL_GOVERNOR_WIRED");
+        if on {
+            tracing::info!(
+                "WINMAC_METAL_GOVERNOR_WIRED: the use is the residency set's bytes, the budget the GPU's wired limit less \
+                 what else macOS has wired (where macOS's wired count can be read)"
+            );
+        }
+        on
+    })
+}
+
+/// The low and free marks of macOS's available memory, in bytes, for a Mac
+/// of `total` bytes and the marks named in the environment (GiB; none: 0).
+fn host_marks(total: u64, low: u64, free: u64) -> (u64, u64) {
+    let low = if low == 0 { total / 32 * 5 } else { low };
+    let free = if free == 0 { low + (1 << 30) } else { free.max(low) };
+    (low, free)
+}
+
+/// With `available` bytes by macOS's count, its `pressure` level (0 unread)
+/// and the marks: what counts as past the target, and whether that holds
+/// on (from below `low` or a warning until `free` is available and the
+/// warning gone).
+fn host_excess(available: u64, pressure: u32, low: u64, free: u64, engaged: bool) -> (u64, bool) {
+    let warned = pressure >= 2;
+    let engaged = warned || available < if engaged { free } else { low };
+    if !engaged {
+        return (0, false);
+    }
+    let mut excess = free.saturating_sub(available);
+    if warned {
+        excess = excess.max(HOST_WARN_LEAST);
+    }
+    if pressure >= 4 {
+        excess = excess.max(HOST_CRITICAL_LEAST);
+    }
+    (excess, excess > 0)
+}
+
+/// macOS's memory at the last read (`WINMAC_METAL_HOST_PRESSURE`), for the
+/// line and the governor.
+#[derive(Clone, Copy, Default)]
+struct Host {
+    available: u64,
+    total: u64,
+    level: u64,
+    pressure: u32,
+    compressor: Option<u64>,
+    swap: Option<u64>,
+    wired: Option<crate::release_copies::host::Wired>,
+    excess: u64,
+    engaged: bool,
+}
+
+static HOST: std::sync::Mutex<Host> = std::sync::Mutex::new(Host {
+    available: 0,
+    total: 0,
+    level: 0,
+    pressure: 0,
+    compressor: None,
+    swap: None,
+    wired: None,
+    excess: 0,
+    engaged: false,
+});
+/// The bytes macOS's memory counts past the target (0: none, or off).
+static HOST_OVER: AtomicU64 = AtomicU64::new(0);
+/// `WINMAC_METAL_GOVERNOR_WIRED`: the budget the wired count leaves (0: none).
+static WIRED_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// What the device has allocated at the last look, and the target handed
+/// to the bridge (its empty heaps are given back above it).
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static BRIDGE_TARGET: AtomicU64 = AtomicU64::new(0);
+
+/// Reads macOS's memory (every [`HOST_EVERY`] frames).
+fn read_host(m: &super::Metal) {
+    static MARKS: OnceLock<(u64, u64)> = OnceLock::new();
+    let Some((total, level, compressor, swap)) = m.host_memory() else { return };
+    let wired = crate::release_copies::host::wired();
+    let (low, free) = *MARKS.get_or_init(|| {
+        let named = |name: &str| bytes_of(std::env::var(name).ok().as_deref(), 1 << 30);
+        let (low, free) = host_marks(total, named("WINMAC_METAL_HOST_LOW_GB"), named("WINMAC_METAL_HOST_FREE_GB"));
+        tracing::info!(
+            low_gib = gib(low),
+            free_gib = gib(free),
+            "metal memory governor: macOS's available memory counts past the target below the low mark, until the free \
+             mark (WINMAC_METAL_HOST_LOW_GB / WINMAC_METAL_HOST_FREE_GB)"
+        );
+        (low, free)
+    });
+    let available = total / 100 * level;
+    let pressure = wired.map_or(0, |w| w.pressure);
+    let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let was = host.engaged;
+    let (excess, engaged) = if host_on() { host_excess(available, pressure, low, free, was) } else { (0, false) };
+    if engaged != was {
+        tracing::info!(
+            available_gib = gib(available),
+            pressure,
+            excess_mib = excess >> 20,
+            "metal memory governor: macOS's memory {}",
+            if engaged { "is short: the governor gives back for it" } else { "is enough again" }
+        );
+    }
+    *host = Host { available, total, level, pressure, compressor, swap, wired, excess, engaged };
+    HOST_OVER.store(excess, Relaxed);
 }
 
 /// The budget named for the run, in bytes; 0: the system's.
@@ -178,21 +346,30 @@ static ASKED_PASS: AtomicBool = AtomicBool::new(false);
 pub(crate) fn figures() -> Option<Figures> {
     match SYSTEM.load(Relaxed) {
         0 => None,
-        system => Some(Figures::new(system, USED.load(Relaxed), asked())),
+        system => Some(Figures::new(system, USED.load(Relaxed), asked()).wired_at_most(WIRED_BUDGET.load(Relaxed))),
     }
 }
 
-/// The target as the last look had it (0: none, or the governor off): what
-/// another asker of the device's memory hands the bridge so that it does
-/// not take the governor's away (`super::poolheap`'s line).
+/// The target handed to the bridge at the last look (0: none, or the
+/// governor off): what another asker of the device's memory hands the
+/// bridge so that it does not take the governor's away (`super::poolheap`'s
+/// line). The device's allocated bytes the governor's figures stand for.
 pub(crate) fn target_now() -> u64 {
-    figures().map_or(0, |f| f.target())
+    BRIDGE_TARGET.load(Relaxed)
+}
+
+/// The target for the bridge, which compares the device's `allocated`
+/// bytes with it: past the governor's target by `excess` (the device's or
+/// macOS's), so much under them; else so much above them as there is room.
+fn bridge_target(allocated: u64, room: u64, excess: u64) -> u64 {
+    allocated.saturating_add(room).saturating_sub(excess).max(1)
 }
 
 /// The bytes the use is past the target by, with what was made since the
-/// look; 0 at or under it, before the first look, and with the governor off.
+/// look, or what macOS's memory counts past it where that is more; 0 at or
+/// under it, before the first look, and with the governor off.
 pub(crate) fn over() -> u64 {
-    figures().map_or(0, |f| f.over(GROWN.load(Relaxed)))
+    figures().map_or(0, |f| f.over(GROWN.load(Relaxed)).max(HOST_OVER.load(Relaxed)))
 }
 
 /// A texture of `bytes` is made in the texture heaps: counted with the
@@ -250,26 +427,43 @@ pub(crate) fn look(frame: u64) -> bool {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     let due = said.at.is_none_or(|at| at.elapsed() >= LINE_EVERY);
     // The target as the last look had it: the bridge gives empty heaps back above it.
-    let target = figures().map_or(0, |f| f.target());
-    let memory = m.memory(target, due);
+    let memory = m.memory(BRIDGE_TARGET.load(Relaxed), due);
     if memory.working_set == 0 {
         return false;
     }
+    let reads_host = host_on() || wired_on();
+    if reads_host && (frame.is_multiple_of(HOST_EVERY) || SYSTEM.load(Relaxed) == 0) {
+        read_host(m);
+    }
+    let host = if reads_host { Some(*HOST.lock().unwrap_or_else(|e| e.into_inner())) } else { None };
+    let wired = host.and_then(|h| h.wired).filter(|_| wired_on() && memory.resident != 0);
+    let used = if wired.is_some() { memory.resident } else { memory.allocated };
+    WIRED_BUDGET.store(
+        wired.map_or(0, |w| wired_budget(memory.working_set, w.limit, w.wired, memory.resident)),
+        Relaxed,
+    );
     SYSTEM.store(memory.working_set, Relaxed);
-    USED.store(memory.allocated, Relaxed);
+    USED.store(used, Relaxed);
+    ALLOCATED.store(memory.allocated, Relaxed);
     GROWN.store(0, Relaxed);
-    let f = Figures::new(memory.working_set, memory.allocated, asked());
+    let f = Figures::new(memory.working_set, used, asked()).wired_at_most(WIRED_BUDGET.load(Relaxed));
     said.peak = said.peak.max(f.used);
     add(LOOKS, 1);
-    let over_bytes = f.over(0);
+    let host_over = HOST_OVER.load(Relaxed);
+    let over_bytes = f.over(0).max(host_over);
     let over = over_bytes > 0;
     if over {
         add(LOOKS_OVER, 1);
     }
+    BRIDGE_TARGET.store(bridge_target(memory.allocated, f.room(), over_bytes), Relaxed);
     if due {
         if said.at.is_some() {
             let counts: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
-            tracing::info!("{}", line(f, said.peak, memory.pruned.saturating_sub(said.pruned), &counts, &memory));
+            let mut text = line(f, said.peak, memory.pruned.saturating_sub(said.pruned), &counts, &memory);
+            if let Some(h) = host {
+                text.push_str(&host_line(&h, memory.allocated, wired.is_some()));
+            }
+            tracing::info!("{text}");
         }
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
@@ -277,7 +471,7 @@ pub(crate) fn look(frame: u64) -> bool {
     if over {
         crate::mips::trim_for_pressure(f.target(), over_bytes);
     }
-    crate::pager::adjust_budget_for_headroom(frame, f.used, f.target());
+    crate::pager::adjust_budget_for_headroom(frame, over_bytes, if host_over > 0 { 0 } else { f.room() }, host_over > 0);
     let pass = needs_pass(frame, over, ASKED_PASS.load(Relaxed), NO_COLD_TEXTURES.load(Relaxed));
     if pass {
         ASKED_PASS.store(false, Relaxed);
@@ -332,6 +526,40 @@ fn line(f: Figures, peak: u64, pruned: u64, counts: &[u64; COUNTS], pools: &supe
         mib(pools.buf),
         mib(pools.buf_used),
     )
+}
+
+/// The line's part for macOS's memory (`WINMAC_METAL_HOST_PRESSURE`,
+/// `WINMAC_METAL_GOVERNOR_WIRED`).
+fn host_line(h: &Host, allocated: u64, wired_use: bool) -> String {
+    let mut s = format!(
+        "; macOS: {:.2} of {:.2} GiB available ({} %), pressure level {}",
+        gib(h.available),
+        gib(h.total),
+        h.level,
+        match h.pressure {
+            0 => "unread".to_string(),
+            p => p.to_string(),
+        }
+    );
+    if let Some(c) = h.compressor {
+        s.push_str(&format!(", compressor {:.2} GiB", gib(c)));
+    }
+    if let Some(w) = h.swap {
+        s.push_str(&format!(", swap {:.2} GiB", gib(w)));
+    }
+    if let Some(w) = h.wired {
+        s.push_str(&format!(", wired {:.2} GiB (GPU limit {})", gib(w.wired), match w.limit {
+            0 => "macOS's own".to_string(),
+            l => format!("{:.2} GiB", gib(l)),
+        }));
+    }
+    if wired_use {
+        s.push_str(&format!(", the use is the residency set's (allocated {:.2} GiB)", gib(allocated)));
+    }
+    if h.engaged {
+        s.push_str(&format!(", {} MiB counted past the target for it", h.excess >> 20));
+    }
+    s
 }
 
 /// Why a change that makes the title reset its frame is refused with these
@@ -471,5 +699,51 @@ mod tests {
         );
         let named = Figures::new(17_800 * MIB, 10 * GIB, 12 * GIB);
         assert!(super::line(named, 0, 0, &[0; COUNTS], &pools).contains("of a budget of 12.00 GiB (WINMAC_METAL_GOVERNOR_GB; the system's 17.38)"));
+    }
+
+    #[test]
+    fn host_marks_default_to_five_32nds_and_a_gib_more() {
+        assert_eq!(host_marks(16 * GIB, 0, 0), (2 * GIB + 512 * MIB, 3 * GIB + 512 * MIB));
+        assert_eq!(host_marks(16 * GIB, 3 * GIB, 0), (3 * GIB, 4 * GIB));
+        assert_eq!(host_marks(16 * GIB, 3 * GIB, 2 * GIB), (3 * GIB, 3 * GIB));
+    }
+
+    #[test]
+    fn host_excess_holds_from_the_low_mark_to_the_free_one() {
+        let (low, free) = (2 * GIB, 3 * GIB);
+        assert_eq!(host_excess(4 * GIB, 1, low, free, false), (0, false));
+        // Between the marks: nothing until it went under the low one.
+        assert_eq!(host_excess(2 * GIB + 512 * MIB, 1, low, free, false), (0, false));
+        assert_eq!(host_excess(GIB + 512 * MIB, 1, low, free, false), (GIB + 512 * MIB, true));
+        assert_eq!(host_excess(2 * GIB + 512 * MIB, 1, low, free, true), (512 * MIB, true));
+        assert_eq!(host_excess(3 * GIB, 1, low, free, true), (0, false));
+        // macOS's warning counts at least 256 MiB, critical 1 GiB, whatever is available.
+        assert_eq!(host_excess(5 * GIB, 2, low, free, false), (256 * MIB, true));
+        assert_eq!(host_excess(5 * GIB, 4, low, free, true), (GIB, true));
+        // Unread level (arm64): the marks alone.
+        assert_eq!(host_excess(GIB, 0, low, free, false), (2 * GIB, true));
+    }
+
+    #[test]
+    fn the_bridge_target_follows_the_excess_and_the_room() {
+        // Allocated mode, under the target: the target itself.
+        let f = Figures::new(16 * GIB, 14 * GIB, 0);
+        assert_eq!(bridge_target(14 * GIB, f.room(), 0), f.target());
+        // Past it: the target again.
+        let f = Figures::new(16 * GIB, 15 * GIB + 300 * MIB, 0);
+        assert_eq!(bridge_target(f.used, f.room(), f.over(0)), f.target());
+        // macOS short by 512 MiB: under what is allocated, so empty heaps go.
+        assert_eq!(bridge_target(10 * GIB, 0, 512 * MIB), 10 * GIB - 512 * MIB);
+        assert_eq!(bridge_target(0, 0, GIB), 1);
+    }
+
+    #[test]
+    fn the_wired_budget_is_the_limit_less_what_else_is_wired() {
+        assert_eq!(wired_budget(12 * GIB, 12 * GIB, 10 * GIB, 7 * GIB), 9 * GIB);
+        assert_eq!(wired_budget(12 * GIB, 0, 3 * GIB, 0), 9 * GIB);
+        assert_eq!(wired_budget(12 * GIB, 12 * GIB, 2 * GIB, 7 * GIB), 12 * GIB);
+        let f = Figures::new(12 * GIB, 7 * GIB, 0).wired_at_most(9 * GIB);
+        assert_eq!(f.budget, 9 * GIB);
+        assert_eq!(Figures::new(12 * GIB, 7 * GIB, 0).wired_at_most(0).budget, 12 * GIB);
     }
 }

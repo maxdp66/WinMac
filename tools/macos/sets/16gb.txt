@@ -29,6 +29,21 @@ WINMAC_EVICT_HEAP_UAV=1
 # settings menu also refuses a change that makes the title reset its frame (old and new render targets together
 # need 1.5 GiB). WINMAC_METAL_GOVERNOR=0 turns it off.
 WINMAC_METAL_GOVERNOR=1
+# macOS's own memory counts for the governor: on an M1 Pro macOS sat at memory pressure warning for a whole world
+# session while the device stood 0.5-1.2 GiB under the target above and the governor let nothing go. Below 2.5 GB
+# available by macOS's count (5/32 of the memory) or at its warning, the bytes up to 3.5 GB count as past the target
+# until that much is free again: unused textures, kept mip levels, staging pools, empty heaps and the title's stream
+# budget give back for it. WINMAC_METAL_HOST_PRESSURE=0 turns it off; WINMAC_METAL_HOST_LOW_GB / _FREE_GB move the
+# marks.
+WINMAC_METAL_HOST_PRESSURE=1
+# Empty heaps given back past the governor's target (above, macOS's memory included) instead of past a fixed 45 % of
+# the memory (7.2 GB here), which the device stands past all the time on these Macs, so every empty heap went at
+# once and was made (and wired) again moments later. Below the target each pool keeps its empty heaps
+# (WINMAC_METAL_KEEP_HEAPS, 2,1,2).
+WINMAC_METAL_BUDGET_GB=0
+# Streamed mip commands recorded for at most 4 ms of the submit thread a frame; the rest wait for the next frame
+# (later sharp mips instead of a frame held for all of them).
+WINMAC_MIPS_DRAIN_MS=4
 # Smaller shared buffer heaps (64 MiB instead of 256 MiB): each holds two 32 MiB pager steps or eight 8 MiB
 # staging chunks cleanly, so reaped steps and trimmed staging pools empty heaps back to macOS 4x sooner.
 WINMAC_METAL_BUF_HEAP_MB=64

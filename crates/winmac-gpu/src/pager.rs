@@ -228,46 +228,89 @@ fn record_base_budgets(t: &Title, current: u64) {
     BUDGET_BASE.store(current, Ordering::Release);
 }
 
+#[cfg(any(windows, test))]
+const ELASTIC_SHRINK_STEP: u64 = 64 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_GROW_STEP: u64 = 32 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_GROW_HEADROOM: u64 = 256 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_MIN_FLOOR: u64 = 512 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_LIVE_CUSHION: u64 = 128 << 20;
+
+/// `WINMAC_ELASTIC_STREAM_BUDGET=0` leaves the title's stream budget alone
+/// while the governor still evicts textures and render targets.
+#[cfg(windows)]
+fn elastic_budget_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_ELASTIC_STREAM_BUDGET").as_deref() != Ok("0"))
+}
+
+/// The title's live stream use plus a cushion, no more than `base`.
+#[cfg(any(windows, test))]
+fn elastic_live_floor(base: u64, title_used: u64) -> u64 {
+    title_used.saturating_add(ELASTIC_LIVE_CUSHION).min(base) & !0xFFFF
+}
+
+/// The next elastic stream budget from the baseline `base`, the budget now
+/// (`current`), the title's live stream use, the bytes the governor counts
+/// past its target (`over`) and its room under it. Shrinks in 64 MiB steps
+/// past the target and grows back in 32 MiB steps with 256 MiB of room, never
+/// under half the baseline or the live use plus 128 MiB. A budget under that
+/// live floor is lifted to it at once, so streaming is never locked out by a
+/// budget shrunk in a quiet moment, except while macOS itself is short
+/// (`host`): then it is held, not lifted.
+#[cfg(any(windows, test))]
+fn next_elastic_budget(base: u64, current: u64, title_used: u64, over: u64, room: u64, host: bool) -> u64 {
+    let live = elastic_live_floor(base, title_used);
+    let floor = ELASTIC_MIN_FLOOR.min(base).max((base / 2) & !0xFFFF).max(live);
+    if !host && current < floor {
+        return floor;
+    }
+    if over > 0 {
+        if current <= floor { current } else { current.saturating_sub(ELASTIC_SHRINK_STEP).max(floor) & !0xFFFF }
+    } else if room >= ELASTIC_GROW_HEADROOM && current < base {
+        current.saturating_add(ELASTIC_GROW_STEP).min(base) & !0xFFFF
+    } else {
+        current
+    }
+}
+
 /// Adjusts the title's stream pool budget elastically based on Metal governor
 /// headroom so the title throttles streaming before hitting macOS working-set
-/// limits, and steps back up smoothly once headroom recovers.
+/// limits, and steps back up smoothly once headroom recovers: `over` is what
+/// the governor counts past its target (the device's or macOS's, `host`
+/// when macOS's), `room` its room under it.
 #[cfg(windows)]
-pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
-    const SHRINK_STEP: u64 = 64 << 20;
-    const GROW_STEP: u64 = 32 << 20;
-    const GROW_HEADROOM: u64 = 256 << 20;
-    const MIN_FLOOR: u64 = 512 << 20;
+pub(crate) fn adjust_budget_for_headroom(frame: u64, over: u64, room: u64, host: bool) {
     const GROW_EVERY_FRAMES: u64 = 30;
     const SHRINK_EVERY_FRAMES: u64 = 5;
 
+    if !elastic_budget_enabled() {
+        return;
+    }
     let base = BUDGET_BASE.load(Ordering::Acquire);
-    if base == 0 || target == 0 {
+    if base == 0 {
         return;
     }
     let Some(t) = TITLE.get() else {
         return;
     };
-    let last = LAST_BUDGET_FRAME.load(Relaxed);
-    let over = used > target;
-    let interval = if over { SHRINK_EVERY_FRAMES } else { GROW_EVERY_FRAMES };
-    if frame < last.saturating_add(interval) {
-        return;
-    }
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    // SAFETY: the title's pool budget and its live stream use, eight bytes each in its mapped image.
     let current = unsafe { (t.budget as *const u64).read_volatile() };
-    let floor = MIN_FLOOR.min(base).max((base / 2) & !0xFFFF);
-    let next = if over {
-        if current <= floor {
-            return;
-        }
-        current.saturating_sub(SHRINK_STEP).max(floor) & !0xFFFF
-    } else if used.saturating_add(GROW_HEADROOM) <= target && current < base {
-        current.saturating_add(GROW_STEP).min(base) & !0xFFFF
-    } else {
-        return;
-    };
+    let title_used = unsafe { (t.used as *const u64).read_volatile() };
+    let next = next_elastic_budget(base, current, title_used, over, room, host);
     if next == current {
         return;
+    }
+    let rescue = next > current && current < elastic_live_floor(base, title_used);
+    if !rescue {
+        let last = LAST_BUDGET_FRAME.load(Relaxed);
+        let interval = if over > 0 { SHRINK_EVERY_FRAMES } else { GROW_EVERY_FRAMES };
+        if frame < last.saturating_add(interval) {
+            return;
+        }
     }
     LAST_BUDGET_FRAME.store(frame, Relaxed);
     let cats = *BASE_CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2280,5 +2323,34 @@ mod tests {
         reset_refusal_spin();
         assert_eq!(refusal_backoff(note_refusal(kind, epoch + 1)), RefusalBackoff::Spin);
         reset_refusal_spin();
+    }
+
+    #[test]
+    fn elastic_budget_keeps_a_cushion_over_live_use_and_holds_under_host_pressure() {
+        const MIB: u64 = 1 << 20;
+        let base = 3977 * MIB;
+        let least = (base / 2) & !0xFFFF;
+        // Past the target it shrinks in 64 MiB steps and stops at the live use plus 128 MiB.
+        let mut cur = base;
+        for _ in 0..40 {
+            cur = next_elastic_budget(base, cur, 2500 * MIB, 200 * MIB, 0, false);
+        }
+        assert_eq!(cur, (2500 + 128) * MIB);
+        // With little live use it stops at half the baseline, as before.
+        let mut cur = base;
+        for _ in 0..40 {
+            cur = next_elastic_budget(base, cur, 1000 * MIB, 200 * MIB, 0, false);
+        }
+        assert_eq!(cur, least);
+        // Shrunk in a quiet moment and the live use rose: lifted at once, also past the target.
+        assert_eq!(next_elastic_budget(base, least, 2200 * MIB, 200 * MIB, 0, false), (2200 + 128) * MIB);
+        // Never past the baseline.
+        assert_eq!(next_elastic_budget(base, least, base - 32 * MIB, 200 * MIB, 0, false), base);
+        // macOS short: held where it is, neither lifted nor shrunk under the live floor.
+        assert_eq!(next_elastic_budget(base, least, 2200 * MIB, 512 * MIB, 0, true), least);
+        assert_eq!(next_elastic_budget(base, 3000 * MIB, 1000 * MIB, 512 * MIB, 0, true), 2936 * MIB);
+        // Room of 256 MiB or more grows it back by 32 MiB; less leaves it.
+        assert_eq!(next_elastic_budget(base, 2500 * MIB, 2000 * MIB, 0, 300 * MIB, false), 2532 * MIB);
+        assert_eq!(next_elastic_budget(base, 2500 * MIB, 2000 * MIB, 0, 100 * MIB, false), 2500 * MIB);
     }
 }
