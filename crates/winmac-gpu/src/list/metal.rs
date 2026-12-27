@@ -48,6 +48,8 @@ pub(crate) mod character_graph;
 /// written by the title between recording and submission are seen.
 pub(crate) struct RectExpand {
     src_va: u64,
+    /// The bytes from `src_va` the bound buffer holds; vertices past them read as zeros, as D3D12 has them.
+    src_len: usize,
     dst_ptr: *mut u8,
     rects: usize,
     stride: usize,
@@ -266,7 +268,7 @@ impl Segment {
             src.resize(in_bytes, 0);
             // SAFETY: `dst_ptr` points to `out_bytes` of an arena of this segment.
             let dst = unsafe { std::slice::from_raw_parts_mut(r.dst_ptr, out_bytes) };
-            if crate::host::read_into(r.src_va as *const u8, &mut src) {
+            if crate::host::read_into(r.src_va as *const u8, &mut src[..r.src_len.min(in_bytes)]) {
                 crate::primitive::expand_rects(&src, dst, r.stride, &r.elements);
             } else {
                 // Zeros, as a fresh buffer had: an arena holds an earlier segment's vertices.
@@ -279,7 +281,11 @@ impl Segment {
             }
             // SAFETY: `dst_ptr` points to a shared Metal buffer of at least `u.len` bytes.
             let dst = unsafe { std::slice::from_raw_parts_mut(u.dst_ptr, u.len) };
-            let _ = crate::host::read_into(u.src_va as *const u8, dst);
+            if !crate::host::read_into(u.src_va as *const u8, dst) {
+                // The pages that are there; zeros for the rest, not what the buffer held.
+                dst.fill(0);
+                crate::host::copy_mapped(u.dst_ptr, u.src_va as *const u8, u.len, false);
+            }
         }
     }
 
@@ -1932,8 +1938,10 @@ impl Recording {
                     self.stage_args = stages;
                     return None;
                 };
-                let src_va = v.address + u64::from(first) * u64::from(v.stride);
-                self.current.rect_expands.push(RectExpand { src_va, dst_ptr, rects: rects as usize, stride, elements: elems });
+                let skipped = u64::from(first) * u64::from(v.stride);
+                let src_va = v.address.wrapping_add(skipped);
+                let src_len = u64::from(v.size).saturating_sub(skipped) as usize;
+                self.current.rect_expands.push(RectExpand { src_va, src_len, dst_ptr, rects: rects as usize, stride, elements: elems });
                 expanded_slots.push((slot, handle, offset, v.stride));
             }
         }
@@ -4099,7 +4107,8 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            let type_off = if int_clears() { int_type_off(view_format) } else { 0 };
+            // Rectangles always: the float program's words are not the target's.
+            let type_off = if int_clears() || !full_clear { int_type_off(view_format) } else { 0 };
             // An integer clear that a load action's colour cannot carry exactly (R32_UINT cleared to +inf, which
             // D3D saturates to all ones) is written as integers, the way a clear of rectangles is.
             let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
@@ -4191,6 +4200,102 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     });
 }
 
+#[cfg(test)]
+mod depth_rects {
+    use super::*;
+
+    #[test]
+    fn depth_texels_are_as_the_format_holds_them() {
+        assert_eq!(depth_texel(format::mtl::DEPTH16_UNORM, 1.0), Some(([0xff, 0xff, 0, 0], 2)));
+        assert_eq!(depth_texel(format::mtl::DEPTH16_UNORM, -1.0), Some(([0; 4], 2)));
+        assert_eq!(depth_texel(format::mtl::DEPTH32_FLOAT, 0.5), Some((0.5f32.to_le_bytes(), 4)));
+        assert_eq!(depth_texel(format::mtl::DEPTH32_FLOAT_STENCIL8, 0.5), Some((0.5f32.to_le_bytes(), 4)));
+        assert_eq!(depth_texel(format::mtl::STENCIL8, 0.5), None);
+    }
+
+    #[test]
+    fn rectangles_are_cut_to_the_target() {
+        let rect = |left, top, right, bottom| crate::list::Rect { left, top, right, bottom };
+        let size = (100, 50);
+        assert_eq!(rect_within(&rect(10, 20, 30, 40), size), Some(([10, 20], [20, 20])));
+        assert_eq!(rect_within(&rect(-5, -5, 200, 200), size), Some(([0, 0], [100, 50])));
+        assert_eq!(rect_within(&rect(100, 0, 120, 50), size), None);
+        assert_eq!(rect_within(&rect(30, 10, 20, 20), size), None);
+        assert_eq!(rect_within(&rect(-20, 0, -10, 10), size), None);
+    }
+}
+
+/// A depth texel of `mtl_format` that holds `depth`, as a copy into the depth plane takes it: its bytes and how many
+/// they are. `None`: no format with depth that copies reach.
+fn depth_texel(mtl_format: u64, depth: f32) -> Option<([u8; 4], usize)> {
+    match mtl_format {
+        format::mtl::DEPTH16_UNORM => {
+            let [a, b] = ((depth.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes();
+            Some(([a, b, 0, 0], 2))
+        }
+        format::mtl::DEPTH32_FLOAT | format::mtl::DEPTH32_FLOAT_STENCIL8 => Some((depth.to_le_bytes(), 4)),
+        _ => None,
+    }
+}
+
+/// `rect` inside a target of `size`: its corner and extent, if any of it is.
+fn rect_within(rect: &super::Rect, size: (u32, u32)) -> Option<([u32; 2], [u32; 2])> {
+    let (x0, y0) = (rect.left.max(0) as u32, rect.top.max(0) as u32);
+    let (x1, y1) = ((rect.right.max(0) as u32).min(size.0), (rect.bottom.max(0) as u32).min(size.1));
+    (x1 > x0 && y1 > y0).then(|| ([x0, y0], [x1 - x0, y1 - y0]))
+}
+
+impl Recording {
+    /// `ClearDepthStencilView` of rectangles: the depth in them is copied from a buffer of the clear's value, so
+    /// that what lies outside them stays (the whole target was cleared before). `place`: level, first slice and
+    /// slices. The stencil, and a target of several samples, which no copy reaches, stay as they are.
+    #[allow(clippy::too_many_arguments)]
+    fn clear_depth_rects(
+        &mut self, resource: This, t: Arc<MetalTexture>, place: (u32, u32, u32), size: (u32, u32), flags: u32, depth: f32, rects: &[super::Rect],
+    ) {
+        const DEPTH_FLAG: u32 = 1;
+        const STENCIL_FLAG: u32 = 2;
+        /// Rows of a rectangle copied at once.
+        const BAND: u32 = 64;
+        let texel = depth_texel(t.format, depth).filter(|_| t.samples <= 1);
+        if flags & STENCIL_FLAG != 0 && format::has_stencil(t.format) || flags & DEPTH_FLAG != 0 && texel.is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(count = rects.len(), ?size, flags, format = t.format, samples = t.samples, "metal: a clear of rectangles of a stencil or multisampled depth target is left out");
+            });
+        }
+        let within: Vec<_> = rects.iter().filter_map(|r| rect_within(r, size)).collect();
+        let (Some((bytes, n)), Some(widest)) = (texel, within.iter().map(|(_, s)| s[0]).max()) else { return };
+        if flags & DEPTH_FLAG == 0 {
+            return;
+        }
+        let tallest = within.iter().map(|(_, s)| s[1]).max().unwrap_or(0).min(BAND);
+        let row = (widest as usize * n).next_multiple_of(256);
+        let len = row * tallest as usize;
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len.next_multiple_of(65536))) else { return };
+        // SAFETY: a new shared buffer of at least `len` bytes nothing else has.
+        let texels = unsafe { std::slice::from_raw_parts_mut(buffer.cpu as *mut u8, len) };
+        texels.chunks_exact_mut(n).for_each(|t| t.copy_from_slice(&bytes[..n]));
+        self.flush_clears_for(resource);
+        self.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
+        let (level, first, slices) = place;
+        let s = &mut self.current.stream;
+        emit_blit_before(s);
+        for slice in first..first + slices {
+            for &([x, y], [w, h]) in &within {
+                for top in (0..h).step_by(BAND as usize) {
+                    let rows = (h - top).min(BAND);
+                    s.upload(buffer.handle, 0, row as u64, row as u64 * u64::from(rows), t.handle, level, slice, [x, y + top, 0], [w, rows, 1]);
+                }
+            }
+        }
+        emit_blit_after(s);
+        t.gpu_wrote();
+        self.current.keep.push(t);
+        self.current.temp_buffers.push(TempBuffer(buffer.handle));
+    }
+}
+
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::dsv_record(handle) else { return };
     // SAFETY: `count` rects when non-null.
@@ -4205,8 +4310,9 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32)
             {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
+                let place = (u32::from(a.level), u32::from(a.slice), slice_count);
+                r.clear_depth_rects(record.resource, t, place, size, flags, depth, rects);
+                return;
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
             r.flush_overlapping_clears(t.handle, a.level, a.slice, slice_count, true, a.texture);
