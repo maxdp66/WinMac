@@ -176,6 +176,11 @@ fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
+    // Plain names only: `join` would follow `..` and absolute paths out of `root`.
+    let plain = |part| matches!(part, std::path::Component::Normal(_));
+    if sub.is_empty() || !Path::new(sub).components().all(plain) {
+        anyhow::bail!("{sub:?} is not a folder in {}", root.display());
+    }
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -291,6 +296,21 @@ mod tests {
         let text = include_str!("../../../winmac.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
+    }
+
+    #[test]
+    fn a_folder_lies_in_its_root() {
+        let root = std::env::temp_dir().join(format!("winmac-subdir-{}", std::process::id()));
+        for out in ["", ".", "..", "../x", "a/..", "a/../../x", "/x"] {
+            assert!(subdir(&root, out).is_err(), "{out:?}");
+        }
+        assert!(!root.exists());
+        // The caches' names, and a title's storage below its id.
+        for sub in ["shaders", "0A1B2C3D/storage"] {
+            assert_eq!(subdir(&root, sub).unwrap(), root.join(sub));
+            assert!(root.join(sub).is_dir());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
