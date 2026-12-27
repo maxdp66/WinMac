@@ -341,7 +341,7 @@ fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::M
     let Ok(layout) = std::alloc::Layout::from_size_align(aligned_len, 16384) else {
         return;
     };
-    // SAFETY: non-zero page-aligned layout, freed before returning.
+    // SAFETY: non-zero page-aligned layout, freed before returning unless the GPU may still write there.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
         return;
@@ -360,7 +360,11 @@ fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::M
             total as u64,
         );
         if let Ok(serial) = m.submit(&mut stream) {
-            let _ = m.wait(serial, Duration::from_secs(2));
+            if m.wait(serial, Duration::from_secs(2)) < serial {
+                // The GPU may still write there: the pages and their buffer are kept for good.
+                tracing::warn!(serial, bytes = aligned_len, "photo: the picture was not read back in 2 s");
+                return;
+            }
             // SAFETY: GPU finished writing `total` bytes into the wrapped buffer.
             let data = unsafe { std::slice::from_raw_parts(ptr, total).to_vec() };
             let _ = sender.send(crate::photo::PhotoFrame {
@@ -1032,7 +1036,7 @@ fn merge_window(work: &VecDeque<SubmitJob>, wider: bool) -> usize {
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
+        let submit = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
             let wider = std::env::var("WINMAC_PACKET_WINDOW").as_deref() == Ok("1");
             let Some(m) = super::metal() else { return };
             super::bridge::promote_frame_thread("submit");
@@ -1168,7 +1172,12 @@ fn workers() {
                                     OWING.notify_one();
                                     serial
                                 }
-                                Err(_) => c.last,
+                                Err(bad) => {
+                                    if STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
+                                        tracing::error!(word = bad, "metal: a stream of uploads did not decode");
+                                    }
+                                    c.last
+                                }
                             }
                         };
                         record_committed_token(seq, s);
@@ -1219,7 +1228,7 @@ fn workers() {
                 }
             }
         });
-        let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
+        let completion = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
             super::bridge::promote_frame_thread("completion");
             loop {
@@ -1259,6 +1268,13 @@ fn workers() {
                 }
             }
         });
+        // Nothing would run or be answered without them: the title would wait for good, with nothing said.
+        for (thread, made) in [("submit", submit), ("completion", completion)] {
+            if let Err(error) = made {
+                tracing::error!(%error, thread, "metal: a queue thread could not be started");
+                panic!("metal: the queue's {thread} thread could not be started: {error}");
+            }
+        }
     });
 }
 
