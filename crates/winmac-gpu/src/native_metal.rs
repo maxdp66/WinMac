@@ -2767,7 +2767,10 @@ pub(crate) mod mirror {
         native: std::sync::Mutex<NativeSlots>,
         /// Typed entries waiting for their texture buffer view's answer
         /// ([`Mirror::settle`]): slot, the ask, the entry written meanwhile.
-        pending: std::sync::Mutex<Vec<(u32, super::textures::Ask, [u64; 3])>>,
+        /// Held while a slot's entry is written, so that an ask and its entry are seen together.
+        pending: std::sync::Mutex<Pending>,
+        /// Held by a [`Mirror::settle`] with asks taken, until their entries are written.
+        settling: std::sync::Mutex<()>,
         /// The GPU address of entry 0.
         #[allow(dead_code)] // read by the native recorder (M3)
         pub(crate) gpu: u64,
@@ -2777,6 +2780,13 @@ pub(crate) mod mirror {
         /// one if shaders write it; 0 for the entries that name none), for
         /// the native pass to declare in use ([`Mirror::texture`]).
         textures: Box<[std::sync::atomic::AtomicU32]>,
+    }
+
+    #[derive(Default)]
+    struct Pending {
+        asks: Vec<(u32, super::textures::Ask, [u64; 3])>,
+        /// Settles that took asks and have not written their entries.
+        settling: u32,
     }
 
     /// The largest bridge texture id a slot's word holds.
@@ -2801,7 +2811,7 @@ pub(crate) mod mirror {
         /// when mirroring is off or the memory or buffer cannot be made.
         pub(crate) fn new(slots: u32) -> Option<Mirror> {
             use windows_sys::Win32::System::Memory::{
-                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
             };
             if !enabled() {
                 return None;
@@ -2825,6 +2835,8 @@ pub(crate) mod mirror {
             let Some((r, gpu)) = super::resolve(base, len) else {
                 tracing::warn!(len, error = ?super::with_client(|c| c.shared().error()).flatten(), "native Metal: mirror heap has no buffer");
                 super::private_released(base);
+                // SAFETY: our reservation, which nothing names.
+                unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
                 return None;
             };
             Some(Mirror {
@@ -2834,6 +2846,7 @@ pub(crate) mod mirror {
                 buffer: (r.buffer, r.offset),
                 native: Default::default(),
                 pending: Default::default(),
+                settling: Default::default(),
                 textures: (0..slots).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             })
         }
@@ -2843,18 +2856,31 @@ pub(crate) mod mirror {
         /// ([`super::textures::settle`]), then each slot not rewritten
         /// meanwhile gets its entry. Before the GPU reads the heap.
         pub(crate) fn settle(&self) {
-            let pending = {
-                let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                if p.is_empty() {
+            let lock = || self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let p = lock();
+                if p.asks.is_empty() && p.settling == 0 {
                     return;
                 }
-                std::mem::take(&mut *p)
+            }
+            // One at a time: who finds the asks taken waits for their entries.
+            let _settling = self.settling.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = {
+                let mut p = lock();
+                if p.asks.is_empty() {
+                    return;
+                }
+                p.settling += 1;
+                std::mem::take(&mut p.asks)
             };
             super::textures::settle();
-            for (index, ask, waiting) in pending {
-                let Some((resource, misalign)) = super::textures::answer(ask) else {
-                    continue;
-                };
+            let answers: Vec<_> = pending
+                .into_iter()
+                .filter_map(|(index, ask, waiting)| Some((index, super::textures::answer(ask)?, waiting)))
+                .collect();
+            let mut p = lock();
+            p.settling -= 1;
+            for (index, (resource, misalign), waiting) in answers {
                 let slot = (self.base + index as usize * ENTRY) as *mut [u64; 3];
                 // SAFETY: the slot is inside our committed memory (checked
                 // when it was written); a plain read and write.
@@ -2931,8 +2957,9 @@ pub(crate) mod mirror {
             if let Some(word) = self.textures.get(index as usize) {
                 word.store(texture_word(texture), Relaxed);
             }
+            let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ask) = ask {
-                self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((index, ask, entry));
+                p.asks.push((index, ask, entry));
             }
             // SAFETY: the slot is inside our committed memory; entries are
             // plain words the GPU reads between submissions.
@@ -4158,7 +4185,7 @@ pub(crate) mod args {
         pub(crate) fn finish(self, compute: bool, native_pipeline: bool) -> Option<u64> {
             let whole = self.missing.is_none();
             let ring = Ring::get();
-            let written = ring.map(|r| r.put(&self.bytes));
+            let written = ring.and_then(|r| r.put(&self.bytes));
             let address = ring.zip(written).filter(|_| whole).map(|(r, at)| r.gpu + at as u64);
             let c = &COUNTS;
             c.bound[usize::from(compute)].fetch_add(1, Relaxed);
@@ -4537,7 +4564,7 @@ pub(crate) mod args {
     pub(crate) fn scratch(bytes: u64) -> Option<winmac_metal_proto::native::Scratch> {
         let r = Ring::get()?;
         let len = (bytes as usize).next_multiple_of(16).max(16);
-        let at = r.put(&vec![0; len + 16]).next_multiple_of(16);
+        let at = r.put(&vec![0; len + 16])?.next_multiple_of(16);
         Some(winmac_metal_proto::native::Scratch {
             buffer: r.buffer,
             offset: r.offset + at as u64,
@@ -4561,7 +4588,7 @@ pub(crate) mod args {
             static RING: OnceLock<Option<Ring>> = OnceLock::new();
             RING.get_or_init(|| {
                 use windows_sys::Win32::System::Memory::{
-                    MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+                    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
                 };
                 // SAFETY: a plain allocation, checked.
                 let base = unsafe {
@@ -4580,6 +4607,8 @@ pub(crate) mod args {
                 let Some((at, gpu)) = super::resolve(base, RING_BYTES) else {
                     tracing::warn!("native Metal: argument ring has no buffer");
                     super::private_released(base);
+                    // SAFETY: our reservation, which nothing names.
+                    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
                     return None;
                 };
                 tracing::info!(bytes = RING_BYTES, gpu, "native Metal: argument ring");
@@ -4595,23 +4624,28 @@ pub(crate) mod args {
         }
 
         /// Copies `bytes` to the next 8-byte aligned place, from the start
-        /// again when the end is reached; returns its offset.
-        fn put(&self, bytes: &[u8]) -> usize {
-            let len = bytes.len().next_multiple_of(8).min(RING_BYTES);
-            let mut at = self.next.fetch_add(len, Relaxed) % RING_BYTES;
-            if at + len > RING_BYTES {
-                at = 0;
-            }
+        /// again when the end is reached; returns its offset. `None`: more
+        /// than the ring holds.
+        fn put(&self, bytes: &[u8]) -> Option<usize> {
+            let at = take(&self.next, bytes.len())?;
             // SAFETY: `at..at + len` lies in the ring's committed memory.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
                     (self.base + at) as *mut u8,
-                    bytes.len().min(len),
+                    bytes.len(),
                 );
             }
-            at
+            Some(at)
         }
+    }
+
+    /// Takes `len` bytes of the ring whose next free byte `next` holds: where they start. A piece that does not fit
+    /// before the end is taken at the start, whole, so that the next one lies behind it.
+    fn take(next: &AtomicUsize, len: usize) -> Option<usize> {
+        let len = len.checked_next_multiple_of(8).filter(|&len| len <= RING_BYTES)?;
+        let start = |at: usize| if at + len > RING_BYTES { 0 } else { at };
+        next.fetch_update(Relaxed, Relaxed, |at| Some(start(at) + len)).ok().map(start)
     }
 
     #[cfg(test)]
@@ -4621,6 +4655,23 @@ pub(crate) mod args {
             D3D12_ROOT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV,
             D3D12_ROOT_PARAMETER1_0,
         };
+
+        /// Pieces taken in turn never overlap within one round, the wrapped one included.
+        #[test]
+        fn ring_pieces_do_not_overlap() {
+            let next = AtomicUsize::new(RING_BYTES - 24);
+            assert_eq!(take(&next, 20), Some(RING_BYTES - 24));
+            assert_eq!(take(&next, 0), Some(RING_BYTES), "nothing, at the end");
+            assert_eq!(take(&next, 100), Some(0));
+            assert_eq!(take(&next, 8), Some(104));
+            // One that does not fit before the end: the next lies behind it.
+            next.store(RING_BYTES - 8, Relaxed);
+            assert_eq!(take(&next, 64), Some(0));
+            assert_eq!(take(&next, 64), Some(64));
+            assert_eq!(take(&next, RING_BYTES), Some(0));
+            assert_eq!(take(&next, RING_BYTES + 1), None);
+            assert_eq!(take(&next, usize::MAX), None);
+        }
 
         fn constants(n: u32) -> D3D12_ROOT_PARAMETER1 {
             D3D12_ROOT_PARAMETER1 {
