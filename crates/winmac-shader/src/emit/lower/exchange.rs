@@ -138,7 +138,15 @@ thread_local! {
 /// be made because only some lanes run the block, or run it more than once:
 /// the places `emit::walk` opens to every lane.
 pub(crate) fn wanted<T>(lowering: impl FnOnce() -> T) -> (T, Vec<usize>) {
+    /// Taken back when the lowering unwinds too, or the thread's next shader would ask as well.
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            WANTED.with(|w| *w.borrow_mut() = None);
+        }
+    }
     WANTED.with(|w| *w.borrow_mut() = Some(Vec::new()));
+    let _clear = Clear;
     let made = lowering();
     let blocks = WANTED.with(|w| w.borrow_mut().take()).unwrap_or_default();
     (made, blocks)

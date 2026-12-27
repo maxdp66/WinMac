@@ -368,8 +368,16 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
         }
     }
     PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { queries: planned, roots, pointers })));
+    /// Taken back when the lowering unwinds too, or the thread's next shader would have it.
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            PLAN.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    let clear = Clear;
     let made = emit_form(&input, options, None);
-    PLAN.with(|p| *p.borrow_mut() = None);
+    drop(clear);
     match made {
         Ok(shader) => {
             LAST_TAKEN.with(|t| *t.borrow_mut() = true);
