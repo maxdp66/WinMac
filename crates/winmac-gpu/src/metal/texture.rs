@@ -291,11 +291,9 @@ impl Drop for MetalTexture {
             };
             drop(leftover);
         }
-        if let Ok(mut views) = self.views.write() {
-            for (_, v) in views.drain() {
-                if v.handle != 0 {
-                    super::memory::bury(v.handle);
-                }
+        for (_, v) in self.views.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+            if v.handle != 0 {
+                super::memory::bury(v.handle);
             }
         }
         if self.handle != 0 {

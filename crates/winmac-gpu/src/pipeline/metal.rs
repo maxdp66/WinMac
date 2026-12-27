@@ -264,6 +264,8 @@ impl Drop for MetalPipeline {
         let mut made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
         made.extend(self.overlay.get().copied().flatten());
         made.extend(self.grid_plain);
+        #[cfg(windows)]
+        made.extend(self.drops.get().copied().flatten());
         for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
                 #[cfg(windows)]
