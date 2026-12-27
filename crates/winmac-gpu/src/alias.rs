@@ -1028,19 +1028,20 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
     alias_locked(base, len, preserve_contents)
 }
 
-/// Mac, log only: whether the
+/// Mac: whether the
 /// buffer D3DMetal mapped for an alias starts inside a 16 KiB host page.
 /// D3DMetal places buffers inside bigger ones at 256-byte steps once small
 /// ones are alive (an M1 Max probe: 47 of 48 mid-page). The remap
 /// below maps whole pages from the page holding `gpu_mem`, so the GPU would
 /// then see the title's bytes shifted by the offset, and the title's last
-/// `offset` bytes would share memory past the buffer. Warns at the 1st, 2nd,
+/// `offset` bytes would share memory past the buffer: it is not aliased, and
+/// the title keeps its memory beside a copy. Warns at the 1st, 2nd,
 /// 4th, ... such buffer; none means this Mac is not hit.
-fn note_mid_page(gpu_mem: *mut u8, base: usize, len: usize) {
+fn mid_page(gpu_mem: *mut u8, base: usize, len: usize) -> bool {
     const HOST_PAGE: usize = 16 << 10;
     let offset = gpu_mem as usize % HOST_PAGE;
     if offset == 0 {
-        return;
+        return false;
     }
     static MID_PAGE: AtomicU64 = AtomicU64::new(0);
     let n = MID_PAGE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1051,9 +1052,10 @@ fn note_mid_page(gpu_mem: *mut u8, base: usize, len: usize) {
             base = format_args!("{base:#x}"),
             len,
             aliased = TOTALS[0].load(Ordering::Relaxed),
-            "an aliased title buffer's D3DMetal buffer starts inside a 16 KiB page: the GPU sees its bytes shifted"
+            "a title buffer's D3DMetal buffer starts inside a 16 KiB page: not aliased, keeping plain memory"
         );
     }
+    true
 }
 
 /// [`alias_region`], under [`LOCK`].
@@ -1078,7 +1080,10 @@ fn alias_locked(base: usize, len: usize, preserve_contents: bool) -> bool {
         tracing::warn!(base = format_args!("{base:#x}"), len, "no host buffer to alias title memory onto; keeping plain memory");
         return false;
     };
-    note_mid_page(gpu_mem, base, len);
+    if mid_page(gpu_mem, base, len) {
+        TOTALS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     // SAFETY: `base` and `gpu_mem` are `len`-byte owned mappings.
     unsafe {
         if preserve_contents {
