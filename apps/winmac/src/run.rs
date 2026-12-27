@@ -1272,23 +1272,28 @@ struct LoaderLock {
 #[cfg(windows)]
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        /// Gives the lock up at the end of `f`, or as a panic in it passes.
+        struct Held<'a>(&'a LoaderLock);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
+        }
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut owner = lock();
+            let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
             while owner.0.is_some_and(|o| o != me) {
                 owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
+        let _held = Held(self);
+        f()
     }
 }
 
@@ -1392,6 +1397,17 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    /// A panic passing through gives the lock up, however deep it is held.
+    #[test]
+    fn a_panic_gives_the_loader_lock_up() {
+        let lock = super::LoaderLock::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock.hold(|| lock.hold(|| panic!("in a DLL's load")))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*lock.owner.lock().unwrap(), (None, 0));
     }
 
     #[test]
