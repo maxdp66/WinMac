@@ -120,23 +120,40 @@ fn dsp_worker() -> &'static mpsc::Sender<DspJob> {
     static WORKER: OnceLock<mpsc::Sender<DspJob>> = OnceLock::new();
     WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<DspJob>();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("winmac DSP worker".into())
             .spawn(move || {
                 #[cfg(windows)]
                 super::apu::promote_audio_thread("dsp-worker");
                 while let Ok(job) = rx.recv() {
-                    run_dsp_job(&job);
-                    let (lock, cv) = &*job.in_flight;
-                    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        cv.notify_all();
-                    }
+                    finish_dsp_job(&job);
                 }
             });
+        if let Err(error) = spawned {
+            // The receiver went with the thread: every send fails.
+            tracing::warn!(%error, "the DSP worker did not start: convolutions run on the title's audio thread");
+        }
         tx
     })
+}
+
+/// Hands `job` to the worker behind `worker`, or runs it here if that is
+/// gone: `XDspDeactivate` waits for every job that was counted.
+fn queue_dsp_job(worker: &mpsc::Sender<DspJob>, job: DspJob) {
+    if let Err(mpsc::SendError(job)) = worker.send(job) {
+        finish_dsp_job(&job);
+    }
+}
+
+/// Runs a job and takes it off its stream's count.
+fn finish_dsp_job(job: &DspJob) {
+    run_dsp_job(job);
+    let (lock, cv) = &*job.in_flight;
+    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *n -= 1;
+    if *n == 0 {
+        cv.notify_all();
+    }
 }
 
 fn run_dsp_job(job: &DspJob) {
@@ -380,7 +397,7 @@ pub extern "system" fn XDspSubmitCommand(
                 gains: command.gains,
                 ticket: next,
             };
-            let _ = dsp_worker().send(job);
+            queue_dsp_job(dsp_worker(), job);
             if !ticket.is_null() {
                 // SAFETY: optional out parameter.
                 unsafe { ticket.write(next) };

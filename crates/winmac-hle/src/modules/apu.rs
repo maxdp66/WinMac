@@ -22,7 +22,7 @@ use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
-use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
+use super::xasync::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
@@ -120,6 +120,25 @@ pub struct ApuResult {
     pitch: f32,
     input_length: u32,
     input: *const u8,
+}
+
+impl ApuResult {
+    /// A command that did its work, with nothing decoded.
+    fn new(id: CommandId) -> Self {
+        Self {
+            id,
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        }
+    }
 }
 
 // SAFETY: the raw pointers are title addresses carried through, never
@@ -536,19 +555,7 @@ fn run_job(
     decoder: &mut Option<OpusDecoder>,
     pcm: &mut Vec<f32>,
 ) -> ApuResult {
-    let mut result = ApuResult {
-        id,
-        state: 0,
-        state_data: 0,
-        usec: 0,
-        error: S_OK,
-        frames: 0,
-        output_length: 0,
-        output: std::ptr::null_mut(),
-        pitch: 1.0,
-        input_length: 0,
-        input: std::ptr::null(),
-    };
+    let mut result = ApuResult::new(id);
     match payload {
         JobPayload::Activate { channels } => {
             let stream = id.stream;
@@ -680,8 +687,15 @@ pub extern "system" fn XApuEnqueueCommand(
 
     if !connection.workers.is_empty() {
         let idx = stream % connection.workers.len();
-        if let Some(tx) = &connection.workers[idx] {
-            let _ = tx.send(WorkerJob { id, payload, slot });
+        let sent = connection.workers[idx].as_ref().is_some_and(|tx| {
+            tx.send(WorkerJob { id, payload, slot: Arc::clone(&slot) }).is_ok()
+        });
+        if !sent {
+            // The worker is gone (its thread ended). The command is counted
+            // and in the results' order, so it ends as a failed one.
+            tracing::error!(stream, "the APU worker is gone: a command fails");
+            slot.complete(ApuResult { error: E_FAIL, ..ApuResult::new(id) });
+            finished(connection, id);
         }
     } else {
         let result = {
@@ -690,11 +704,7 @@ pub extern "system" fn XApuEnqueueCommand(
             run_job(id, payload, connection.options, &mut streams[stream], pcm)
         };
         slot.complete(result);
-        connection.ready.fetch_add(1, Ordering::Release);
-        if id.options & SIGNAL != 0 && !connection.event.is_null() {
-            // SAFETY: our event.
-            unsafe { SetEvent(connection.event) };
-        }
+        finished(connection, id);
     }
 
     if !total.is_null() {
@@ -710,6 +720,15 @@ pub extern "system" fn XApuEnqueueCommand(
         d.opus_tid = current_tid();
     }
     S_OK
+}
+
+/// Counts a command ended on the caller's thread, and signals if it asks.
+fn finished(connection: &Connection, id: CommandId) {
+    connection.ready.fetch_add(1, Ordering::Release);
+    if id.options & SIGNAL != 0 && !connection.event.is_null() {
+        // SAFETY: our event.
+        unsafe { SetEvent(connection.event) };
+    }
 }
 
 /// Decodes one packet into the command's output buffer, keeping the frames
