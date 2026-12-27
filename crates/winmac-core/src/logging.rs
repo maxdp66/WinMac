@@ -258,12 +258,18 @@ impl AsyncMakeWriter {
 
         let pending = Arc::new(Mutex::new(Some(buf)));
         let queued = queue.tx.try_send(LogMsg::Error(pending.clone())).is_ok();
-        if !queued || !queue.flush(ERROR_TIMEOUT) {
+        if (!queued || !queue.flush(ERROR_TIMEOUT)) && self.file.is_some() {
             let buf = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(buf) = buf {
                 self.write_file(&buf);
                 queue.submitted.fetch_sub(1, Ordering::Relaxed);
             }
+        } else if !queued {
+            // No file to write it to, and a stderr that may be stuck: counted
+            // with the lines the worker says it lost. (One that was queued
+            // stays so, and comes out when stderr does.)
+            queue.submitted.fetch_sub(1, Ordering::Relaxed);
+            queue.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
