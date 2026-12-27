@@ -599,7 +599,7 @@ extern "system" fn list_release(this: This) -> u32 {
     // A queue may still hold some of its host lists; they are its own, and
     // the last of them takes what the list owned.
     #[cfg(windows)]
-    if !this.is_null() && object::refs(this) == 1 {
+    let last = |this: This| {
         end_hoist(this);
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &*this.cast::<List>() };
@@ -611,8 +611,10 @@ extern "system" fn list_release(this: This) -> u32 {
             let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
             leave(held, uploads, state);
         }
-    }
-    object::release_boxed::<List>(this)
+    };
+    #[cfg(not(windows))]
+    let last = |_: This| ();
+    object::release_after::<List>(this, last)
 }
 extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.

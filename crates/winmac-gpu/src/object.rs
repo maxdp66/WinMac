@@ -96,6 +96,7 @@ pub(crate) fn release_ref(this: This) -> u32 {
 }
 
 /// An object's reference count.
+#[cfg(test)]
 pub(crate) fn refs(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.load(Ordering::Acquire)
@@ -162,10 +163,19 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_after::<T>(this, |_| ())
+}
+
+/// [`release_boxed`], `last` called with the object, still whole, by whoever
+/// gives up the last reference (and only then), before it is freed.
+pub(crate) fn release_after<T>(this: This, last: impl FnOnce(This)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            // References `last` takes and gives back never free it.
+            refs.store(1, Ordering::Release);
+            last(this);
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -449,6 +459,34 @@ mod tests {
 
     const TAG: Iid = [1; 16];
     const OTHER_TAG: Iid = [2; 16];
+
+    /// Of two threads that give up the last two references at once, one runs
+    /// what comes last, once, with the object whole.
+    #[test]
+    fn what_comes_last_runs_once_whoever_releases_last() {
+        use std::sync::atomic::AtomicU32;
+        for _ in 0..500 {
+            let object = new_test_object() as usize;
+            add_ref(object as This);
+            let (ran, start) = (AtomicU32::new(0), std::sync::Barrier::new(2));
+            let release = || {
+                start.wait();
+                release_after::<Object>(object as This, |this| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    // A reference taken and given back in it frees nothing.
+                    add_ref(this);
+                    assert_eq!(release_boxed::<Object>(this), 1);
+                })
+            };
+            let left = std::thread::scope(|s| {
+                let other = s.spawn(release);
+                let mut left = [release(), other.join().unwrap()];
+                left.sort_unstable();
+                left
+            });
+            assert_eq!((ran.load(Ordering::Relaxed), left), (1, [0, 1]));
+        }
+    }
 
     extern "system" fn release_test_object(this: This) -> u32 {
         release_boxed::<Object>(this)
