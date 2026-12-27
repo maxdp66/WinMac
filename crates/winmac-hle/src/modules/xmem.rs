@@ -1451,7 +1451,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
 /// copies (`winmac_gpu`, queue `CopyPageMappingsBatchX`): the title
 /// maps pages into a pool view, then has the GPU map them into its tiled
-/// heap. Page by page; false if a source page is not mapped physical memory.
+/// heap. Page by page; false if a source page is not mapped physical memory,
+/// which leaves `to` as it was.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`WINMAC_ALIAS_PHYSICAL` set), else nothing.
@@ -1509,7 +1510,10 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
                 source_runs.push((PAGE, slice));
             }
         }
-        direct_overwrite = all_valid && all_metal;
+        if !all_valid {
+            return false;
+        }
+        direct_overwrite = all_metal;
     }
     unmap(&mut physical, to, len, !direct_overwrite, !direct_overwrite);
     if from != 0 {
@@ -2805,6 +2809,14 @@ mod tests {
         assert_eq!(others(at(a, 2)), [at(b, 1) as usize], "unmapped views are forgotten");
         assert_eq!(query(b).host.State, MEM_RESERVE);
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
+        // A source with a page missing leaves what the destination shows.
+        assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { b.cast::<u8>().read() }, 7);
+        assert!(!map_alias(b as u64, a as u64, 2 * PAGE as u64), "page 1 of the source is not mapped");
+        assert_eq!(query(b).host.State, windows_sys::Win32::System::Memory::MEM_COMMIT);
+        // SAFETY: still mapped.
+        assert_eq!(unsafe { b.cast::<u8>().read() }, 7);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
     }
