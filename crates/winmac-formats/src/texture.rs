@@ -1436,7 +1436,11 @@ const fn micro_order(kind: usize, element_log2: usize, rows: usize, chunk: usize
 /// compare with the fast path off — every chunk walked, as the compare
 /// was before the slice guard ([`changed_runs`]) — kept public for the
 /// bench that times both.
+///
+/// # Panics
+/// If the two are not of one length.
 pub fn walk_changed(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(usize, usize)>) {
+    assert_eq!(kept.len(), fresh.len(), "a chunk and its copy");
     let n = fresh.len();
     let mut i = 0;
     while i < n {
@@ -1591,7 +1595,11 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 /// so a refresh reads it whole and compares,
 /// and almost every chunk of almost every refresh is equal. Returns the
 /// exact same runs and updated `kept` bytes as [`walk_changed`].
+///
+/// # Panics
+/// If the two are not of one length.
 pub fn changed_runs(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(usize, usize)>) {
+    assert_eq!(kept.len(), fresh.len(), "a chunk and its copy");
     // Compare in 64 KiB outer chunks (matching console page size) so unchanged
     // MiB reads take a handful of slice compares with zero double-scanning when
     // a chunk differs, then narrow differing pages to 4 KiB blocks and scan
