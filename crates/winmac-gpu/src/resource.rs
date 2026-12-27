@@ -747,7 +747,12 @@ fn place<'a>(
             };
         };
         tracing::debug!(?desc, ?one, "allocation info");
-        let offset = total.size.next_multiple_of(one.alignment);
+        let placed = total.size.checked_next_multiple_of(one.alignment);
+        let Some((offset, end)) = placed.and_then(|offset| Some((offset, offset.checked_add(one.size)?))) else {
+            tracing::warn!(?desc, "resources past the end of the address space");
+            each(i, AllocationInfo1 { offset: u64::MAX, alignment: 0, size: u64::MAX });
+            return AllocationInfo { size: u64::MAX, alignment: 0 };
+        };
         each(
             i,
             AllocationInfo1 {
@@ -756,7 +761,7 @@ fn place<'a>(
                 size: one.size,
             },
         );
-        total.size = offset + one.size;
+        total.size = end;
         total.alignment = total.alignment.max(one.alignment);
     }
     total
@@ -958,9 +963,34 @@ struct Resource {
     /// given up by [`evict`]); `Some(None)`: the host refused it.
     #[cfg(windows)]
     host: std::sync::Mutex<Option<Option<std::sync::Arc<HostTexture>>>>,
+    /// When a host texture that could not be made is tried again.
+    #[cfg(windows)]
+    host_retry: std::sync::Mutex<Retry>,
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
+}
+
+/// Tries of something that failed: again after 1 s, 2 s, 4 s and so on,
+/// [`Retry::MOST`] times (what the host never takes is not asked for good).
+#[derive(Default)]
+struct Retry {
+    failed: u32,
+    /// In milliseconds ([`now_ms`]).
+    next: u64,
+}
+
+impl Retry {
+    const MOST: u32 = 6;
+
+    fn due(&self, now: u64) -> bool {
+        self.failed <= Self::MOST && now >= self.next
+    }
+
+    fn failed(&mut self, now: u64) {
+        self.next = now + (1000 << self.failed.min(Self::MOST));
+        self.failed += 1;
+    }
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1889,7 +1919,10 @@ impl Resource {
     /// textures made on first use").
     #[cfg(windows)]
     fn host(&self) -> Option<std::sync::Arc<HostTexture>> {
-        if let Some(made) = self.host.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let retry = || self.host_retry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = self.host.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            && (made.is_some() || !retry().due(now_ms()))
+        {
             return made;
         }
         // Made without the lock held (`shared_texture` takes the memory
@@ -1900,8 +1933,17 @@ impl Resource {
         // mac (`WINMAC_PREP_GATHER`): what a walk of the heaps' textures
         // finds changes (`crate::prep_cut`).
         crate::prep_cut::textures_changed();
-        // A texture made meanwhile by another thread is the memory's too.
-        self.host.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(made).clone()
+        if made.is_none() {
+            retry().failed(now_ms());
+        }
+        // A texture made meanwhile by another thread is the memory's too; a
+        // failure never takes its place.
+        let mut held = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(theirs)) = &*held {
+            return Some(theirs.clone());
+        }
+        *held = Some(made.clone());
+        made
     }
 
     fn data(&self) -> *mut u8 {
@@ -2563,6 +2605,8 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: std::sync::Mutex::new(None),
+        #[cfg(windows)]
+        host_retry: Default::default(),
         // The clear value names the format too: format, then color or
         // depth and stencil (5 words), kept for when the texture is made.
         #[cfg(windows)]
@@ -2872,9 +2916,14 @@ pub(crate) extern "system" fn register_page_pool(
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
     let mut pools = page_pools();
-    pools.push(Some((address, pages)));
+    // The first place a removed pool left, else a new one.
+    let at = pools.iter().position(Option::is_none).unwrap_or(pools.len());
+    if at == pools.len() {
+        pools.push(None);
+    }
+    pools[at] = Some((address, pages));
     // SAFETY: checked non-null; the title passes room for a handle.
-    unsafe { out.write(pools.len()) };
+    unsafe { out.write(at + 1) };
     S_OK
 }
 
@@ -4038,6 +4087,28 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
+    }
+
+    /// Two buffers that end past 2^64 have the documented unknown size.
+    #[test]
+    fn placement_past_the_address_space_has_no_size() {
+        let huge = buffer(u64::MAX - (1 << 20));
+        let mut placed = Vec::new();
+        let total = place([huge, huge].iter(), |i, one| placed.push((i, one.size)));
+        assert_eq!((total.size, total.alignment), (u64::MAX, 0));
+        assert_eq!(placed.last(), Some(&(placed.len() - 1, u64::MAX)));
+    }
+
+    #[test]
+    fn a_failed_host_texture_is_tried_again_later_and_not_for_good() {
+        let mut retry = Retry::default();
+        assert!(retry.due(0));
+        retry.failed(5000);
+        assert!(!retry.due(5999) && retry.due(6000));
+        for _ in 0..Retry::MOST {
+            retry.failed(0);
+        }
+        assert!(!retry.due(u64::MAX));
     }
 
     #[test]
