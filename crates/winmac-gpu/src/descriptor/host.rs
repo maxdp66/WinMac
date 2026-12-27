@@ -335,6 +335,7 @@ pub(crate) struct HostHeap {
     /// mac (`WINMAC_HEAP_SYNC_FAST=1`): staged CPU descriptors for buffer
     /// views and `null_view`, copied via `CopyDescriptorsSimple`.
     staged_fast: Mutex<Option<sync_fast::StagedState>>,
+    _range: GpuRange,
 }
 
 /// mac: slots, and runs of title heap memory (`HostHeap::left`).
@@ -343,6 +344,18 @@ type Left = (Vec<u32>, Vec<(usize, usize)>);
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
+
+/// A heap's entry in [`GPU_RANGES`], taken out when the heap goes.
+struct GpuRange(u64);
+
+impl Drop for GpuRange {
+    fn drop(&mut self) {
+        let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = ranges.iter().position(|r| r.0 == self.0) {
+            ranges.swap_remove(i);
+        }
+    }
+}
 
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
@@ -527,6 +540,7 @@ impl HostHeap {
             widened: Default::default(),
             uploads: Default::default(),
             staged_fast: Mutex::new(None),
+            _range: GpuRange(gpu),
         };
         if !sampler {
             crate::bindless::register(&h.viewed);
@@ -542,7 +556,9 @@ impl HostHeap {
         // null instead.
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, total) {
-            tracing::warn!(error = %e, "host descriptor heap not made null");
+            // A slot never written would be a wild address: no heap instead.
+            tracing::error!(error = %e, count, sampler, "host descriptor heap not made null: refused");
+            return None;
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         // What shaders read instead of a slot without a buffer view where
@@ -1569,6 +1585,13 @@ impl HostHeap {
     /// (`for_draw`), which also copy their data: a host copy of a buffer is
     /// made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<ViewPin> {
+        self.mirror_within(index, handle, for_draw, 16)
+    }
+
+    /// [`HostHeap::mirror`], begun again at most `tries` times when the title
+    /// writes the slot meanwhile. One it never leaves alone is as one with
+    /// nothing to read; its next use looks again.
+    fn mirror_within(&self, index: u32, handle: u64, for_draw: bool, tries: u32) -> Option<ViewPin> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -1665,7 +1688,7 @@ impl HostHeap {
             if unsafe { (handle as *const [u32; 3]).read_unaligned() } != [tag, i, generation] {
                 drop(made);
                 drop(view);
-                return self.mirror(index, handle, for_draw);
+                return self.mirror_within(index, handle, for_draw, tries.checked_sub(1)?);
             }
             if made.get(index) == key && !needs_remake() {
                 return Some(view);
