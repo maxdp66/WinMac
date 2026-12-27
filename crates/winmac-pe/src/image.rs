@@ -191,7 +191,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -395,6 +395,7 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -421,7 +422,18 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            let rva = va_to_rva(va, image_base)?;
+            // The loader calls it: code of the image, or nothing.
+            let code = rva < size_of_image
+                && sections.iter().any(|s| {
+                    let size = s.virtual_size.get(LE).max(s.size_of_raw_data.get(LE));
+                    s.characteristics.get(LE) & pe::IMAGE_SCN_MEM_EXECUTE == pe::IMAGE_SCN_MEM_EXECUTE
+                        && rva.checked_sub(s.virtual_address.get(LE)).is_some_and(|at| at < size)
+                });
+            if !code {
+                return Err(PeError::Malformed(format!("TLS callback 0x{rva:x} outside of the image's code")));
+            }
+            callback_rvas.push(rva);
         }
     }
     Ok(Some(TlsInfo {
@@ -543,6 +555,30 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    /// A TLS callback is called by the loader: only code of the image is taken.
+    #[test]
+    fn tls_callbacks_lie_in_the_images_code() {
+        let parse = |callback: u64, executable: bool| {
+            let mut body = vec![0u8; 0x200];
+            // The TLS directory at 0x1000, its callback array at 0x1100.
+            body[24..32].copy_from_slice(&0x1_8000_1100u64.to_le_bytes());
+            body[0x100..0x108].copy_from_slice(&callback.to_le_bytes());
+            let mut data = synthetic_image(&body);
+            let opt = 0x58;
+            data[opt + 112..opt + 120].fill(0);
+            data[opt + 184..opt + 188].copy_from_slice(&0x1000u32.to_le_bytes());
+            data[opt + 188..opt + 192].copy_from_slice(&40u32.to_le_bytes());
+            let flags: u32 = if executable { 0x6000_0020 } else { 0x4000_0040 };
+            data[opt + 240 + 36..opt + 240 + 40].copy_from_slice(&flags.to_le_bytes());
+            ImageInfo::parse(&data).map(|i| i.tls.unwrap().callback_rvas)
+        };
+        assert_eq!(parse(0x1_8000_1180, true).unwrap(), [0x1180]);
+        assert!(parse(0x1_8000_1180, false).is_err());
+        for outside in [0x1_8000_0010, 0x1_8000_1200, 0x1_8000_2000, 0x1_9000_0000] {
+            assert!(parse(outside, true).is_err(), "{outside:#x}");
+        }
     }
 
     #[test]
