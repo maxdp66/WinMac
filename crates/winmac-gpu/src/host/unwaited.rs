@@ -808,7 +808,7 @@ impl Host {
             }
             queue.Signal(&self.fence, *submitted)
         };
-        match &signalled {
+        let signalled = match signalled {
             // The event is asked for now, as for a waited submission, and
             // only wakes the wait: the fence's value decides
             // ([`Host::wait_left`]).
@@ -825,9 +825,14 @@ impl Host {
                     // SAFETY: the fence and event are ours.
                     let _ = unsafe { self.fence.SetEventOnCompletion(*submitted, event) };
                 }
+                true
             }
-            Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-        }
+            // Waited for here: what finishes it would not know when it has run.
+            Err(e) => {
+                tracing::warn!(error = %e, "host submission not signalled");
+                self.signal_late(&queue, mark, *submitted)
+            }
+        };
         // Time on the host GPU's side, as when the submission is waited
         // for: the frame line's GPU time.
         let giving = started.elapsed().as_micros() as u64;
@@ -879,7 +884,7 @@ impl Host {
         }
         let left = Left {
             value: *submitted,
-            signalled: signalled.is_ok(),
+            signalled,
             stood: false,
             lists: title.to_vec(),
             writes,

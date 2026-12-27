@@ -132,11 +132,17 @@ impl Ring {
         match signalled {
             Ok(()) => slot.value = value,
             Err(e) => {
-                // Its run cannot be seen: the list and what it holds are
-                // kept for good, and the presents after wait as before.
-                slot.value = u64::MAX;
+                // The presents after wait as before. Waited for here by
+                // another sign; without one the list and what it holds are
+                // kept for good.
                 self.broken = true;
                 tracing::warn!(error = %e, "WINMAC_LANDER=2: a present copy sent ahead could not be signalled");
+                if host.ran_unsignalled(queue, None) {
+                    slot.held.clear();
+                    slot.value = 0;
+                } else {
+                    slot.value = u64::MAX;
+                }
             }
         }
         true
@@ -164,11 +170,10 @@ impl Ring {
     }
 
     /// Waits for every copy in the air (a resize of the swap chain, a new
-    /// one, the ring dropped).
-    pub(crate) fn drain(&self) {
-        if self.slots.iter().any(|s| s.value > 0 && s.value != u64::MAX) {
-            self.ran(self.sent);
-        }
+    /// one, the ring dropped). Whether they have all run.
+    pub(crate) fn drain(&self) -> bool {
+        let last = self.slots.iter().map(|s| s.value).filter(|&v| v != u64::MAX).max().unwrap_or(0);
+        (last == 0 || self.ran(last)) && self.slots.iter().all(|s| s.value != u64::MAX)
     }
 
     /// The last value signalled (tests).
@@ -186,7 +191,11 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        self.drain();
+        if !self.drain() {
+            // What the GPU may still use is never let go.
+            let done = self.completed().unwrap_or(0);
+            self.slots.drain(..).filter(|s| s.value > done).for_each(std::mem::forget);
+        }
     }
 }
 

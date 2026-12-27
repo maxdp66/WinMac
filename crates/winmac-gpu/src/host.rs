@@ -216,6 +216,50 @@ impl Mark {
     }
 }
 
+#[cfg(test)]
+mod range_tests {
+    use super::{join, meets};
+
+    /// The joined ranges answer as a look at every one of them does.
+    #[test]
+    fn joined_ranges_meet_what_any_of_them_meets() {
+        let mut seed = 7usize;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..200 {
+            let ranges: Vec<(usize, usize)> = (0..next(12)).map(|_| (next(200), next(20))).map(|(a, n)| (a, a + n)).collect();
+            let mut joined = ranges.clone();
+            join(&mut joined);
+            assert!(joined.windows(2).all(|w| w[0].1 < w[1].0), "{joined:?}");
+            for from in 0..220 {
+                let to = from + 1 + next(9);
+                let any = ranges.iter().any(|&(a, b)| a < b && a < to && from < b);
+                assert_eq!(meets(&joined, from, to), any, "{ranges:?} {from}..{to}");
+            }
+        }
+    }
+}
+
+/// Sorts `ranges` (from, to) and joins those that meet; empty ones go.
+fn join(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let meet = next.0 <= last.1;
+        if meet {
+            last.1 = last.1.max(next.1);
+        }
+        meet
+    });
+}
+
+/// Whether one of `ranges` ([`join`]ed) has a byte of `[from, to)`.
+fn meets(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    ranges.get(ranges.partition_point(|r| r.1 <= from)).is_some_and(|r| r.0 < to)
+}
+
 /// Submissions that did not run to their mark, and queues made since to
 /// replace one that stopped running work.
 static LOST: [std::sync::atomic::AtomicU64; 2] = [
@@ -1845,6 +1889,48 @@ impl Host {
         }
     }
 
+    /// After lists went to `queue` and the signal behind them was refused:
+    /// waits until they have run by another sign (a fence of its own, or
+    /// the `mark` they end with and its number), so that nothing they use is
+    /// touched before. A removed device runs nothing more. False: there was
+    /// no sign, or none came in 10 s.
+    fn ran_unsignalled(&self, queue: &ID3D12CommandQueue, mark: Option<(&Mark, u64)>) -> bool {
+        // SAFETY: a plain query.
+        let removed = || unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+        // SAFETY: plain object creation, and a signal of the new fence.
+        let fence = unsafe {
+            self.device
+                .CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+                .and_then(|fence| queue.Signal(&fence, 1).map(|()| fence))
+        }
+        .ok();
+        let started = Instant::now();
+        loop {
+            // SAFETY: a plain query of the fence above.
+            let ran = fence.as_ref().is_some_and(|fence| unsafe { fence.GetCompletedValue() } >= 1)
+                || mark.is_some_and(|(mark, value)| mark.saw(value));
+            if ran || removed() {
+                return true;
+            }
+            if fence.is_none() && mark.is_none() || started.elapsed() > Duration::from_secs(10) {
+                tracing::error!("a host submission could not be signalled, and nothing shows that it ran");
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// [`Host::ran_unsignalled`] for submission `value`: once it has run, the
+    /// fence says so to all that wait for it.
+    fn signal_late(&self, queue: &ID3D12CommandQueue, mark: Option<&Mark>, value: u64) -> bool {
+        let ran = self.ran_unsignalled(queue, mark.map(|m| (m, value)));
+        if ran {
+            // SAFETY: our fence; all before `value` on the queue has run too.
+            let _ = unsafe { self.fence.Signal(value) };
+        }
+        ran
+    }
+
     /// The queue submissions go to now.
     fn queue(&self) -> ID3D12CommandQueue {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -1960,8 +2046,11 @@ impl Host {
         }
         if HOLDS_SUBMISSIONS.with(std::cell::Cell::get) {
             // mac: with flights the submission left may still run while
-            // the next one is prepared under the lock: the GPU first.
-            if unwaited::flights::on() {
+            // the next one is prepared under the lock: the GPU first. With
+            // the relay the flights are in its line, not in `VALUE`.
+            if relay::on() {
+                self.stand();
+            } else if unwaited::flights::on() {
                 self.stand_beside();
             }
             return None;
@@ -2443,18 +2532,19 @@ impl Host {
                 #[cfg(test)]
                 tests::native_call(group.len() - first);
                 queue.ExecuteCommandLists(&group[first..]);
-                let waited = queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
-                match waited {
+                match queue.Signal(&self.fence, *submitted) {
                     Ok(()) => {
+                        // Without its event the wait looks at the fence once a second.
+                        if let Err(e) = self.fence.SetEventOnCompletion(*submitted, self.event) {
+                            tracing::warn!(error = %e, "no event for a host submission: its fence is polled");
+                        }
                         let _waiting = crate::serial_clocks::hold(crate::serial_clocks::Holder::GpuWait);
                         self.wait_for(*submitted);
                         true
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "host submission not waited for");
-                        false
+                        tracing::warn!(error = %e, "host submission not signalled");
+                        self.signal_late(&queue, mark, *submitted)
                     }
                 }
             };
@@ -2716,14 +2806,14 @@ impl Host {
         // A range overlapping a withheld one of the same copy is withheld
         // too: its copy-back would take the other's bytes along (pages a
         // program using title memory and another both wrote).
-        let held: Vec<(usize, usize, usize)> = back
-            .iter()
-            .filter(|b| !b.3)
-            .map(|(s, a, n, _)| (std::sync::Arc::as_ptr(s) as usize, *a, *n))
-            .collect();
+        let mut held: std::collections::HashMap<usize, Vec<(usize, usize)>> = std::collections::HashMap::new();
+        for (s, a, n, _) in back.iter().filter(|b| !b.3) {
+            held.entry(std::sync::Arc::as_ptr(s) as usize).or_default().push((*a, *a + *n));
+        }
+        held.values_mut().for_each(join);
         for b in back.iter_mut().filter(|b| b.3) {
             let copy = std::sync::Arc::as_ptr(&b.0) as usize;
-            b.3 = !held.iter().any(|&(c, a, n)| c == copy && a < b.1 + b.2 && b.1 < a + n);
+            b.3 = !held.get(&copy).is_some_and(|ranges| meets(ranges, b.1, b.1 + b.2));
         }
         // mac: withheld writes kept out of title memory (copies) and in it
         // anyway (aliased regions, views): counted for the frame line; with
@@ -6713,7 +6803,8 @@ impl Host {
         let queue = self.queue();
         let mut shown = None;
         if presenter.as_ref().is_some_and(|p| p.queue != queue) {
-            // mac (`WINMAC_LANDER=2`): its copies in the air first.
+            // mac (`WINMAC_LANDER=2`): its copies in the air first (what one
+            // that does not run uses is kept, `present_ahead::Ring`'s drop).
             if let Some(p) = presenter.as_ref() {
                 p.ahead.drain();
             }
@@ -6795,7 +6886,14 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // mac (`WINMAC_LANDER=2`): with nothing in the air.
             present_ahead::settle_late(present_ahead::S_RESIZE);
-            p.ahead.drain();
+            if !p.ahead.drain() {
+                // Copies into the buffers may still run: they stay as they
+                // are (the ring's drop), and a new swap chain is made.
+                tracing::warn!(width, height, "copies into the swap chain did not end: a new one is made for the new size");
+                *presenter = None;
+                retry.next_attempt = Some(Instant::now() + Duration::from_secs(1));
+                return None;
+            }
             let resized = retry.attempt(Instant::now(), || {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
@@ -6914,7 +7012,20 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let presented = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if presented.is_err() {
+                static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    let removed = self.device.GetDeviceRemovedReason().err();
+                    tracing::warn!(n, result = format_args!("{:#x}", presented.0), ?removed, "a frame was not presented; a new swap chain is made");
+                }
+                // All it was given has run (or is kept by the ring's drop).
+                drop(back);
+                *presenter = None;
+                retry.next_attempt = Some(Instant::now() + Duration::from_secs(1));
+                return None;
+            }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
