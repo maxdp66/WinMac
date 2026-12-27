@@ -82,6 +82,8 @@ pub struct Bools {
     memo_bits: u32,
     /// Results stored since it last grew.
     memo_stores: usize,
+    /// Calls of `ite`, `forget` or `restrict` within each other now ([`MAX_DEPTH`]).
+    depth: u32,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -184,6 +186,10 @@ fn unique_hash(v: u32, lo: Bool, hi: Bool) -> u64 {
 fn unique_slot(h: u64, b: Bool) -> u32 {
     ((h >> (32 + NODE_BITS)) as u32) << NODE_BITS | b.0
 }
+/// How deep a walk of diagrams calls itself: one level a variable, so a
+/// program of very many conditions could run out of stack. One that needs
+/// more is refused as one with too many nodes is.
+const MAX_DEPTH: u32 = 2048;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// `ite`'s computed table is direct-mapped, as BDD packages keep one: a new
@@ -215,6 +221,7 @@ impl Bools {
             memo: Vec::new(),
             memo_bits: 0,
             memo_stores: 0,
+            depth: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -349,6 +356,16 @@ impl Bools {
         self.memo_stores = 0;
     }
 
+    /// One level deeper, or `overflow`; whoever gets true comes back up.
+    fn deeper(&mut self) -> bool {
+        if self.depth >= MAX_DEPTH {
+            self.overflow = true;
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
         if self.overflow {
             return Bool::FALSE;
@@ -373,8 +390,12 @@ impl Bools {
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
+        if !self.deeper() {
+            return Bool::FALSE;
+        }
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
+        self.depth -= 1;
         let r = self.mk(v, lo, hi);
         if !self.overflow {
             // The recursion may have grown the table: the slot is looked up again.
@@ -410,7 +431,7 @@ impl Bools {
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
         let mut budget = MAX_MEET;
-        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
+        self.meet_in(all.to_vec(), 0, &mut budget, &mut HashSet::new())
     }
 
     /// `refuted`: conditions no lane meets, so a split reaching them again
@@ -418,6 +439,7 @@ impl Bools {
     fn meet_in(
         &self,
         mut all: Vec<(Bool, bool)>,
+        depth: u32,
         budget: &mut usize,
         refuted: &mut HashSet<Vec<(Bool, bool)>>,
     ) -> bool {
@@ -431,7 +453,7 @@ impl Bools {
         if refuted.contains(&all) {
             return false;
         }
-        if all.is_empty() || *budget == 0 {
+        if all.is_empty() || *budget == 0 || depth >= MAX_DEPTH {
             return true;
         }
         *budget -= 1;
@@ -445,7 +467,7 @@ impl Bools {
                     (if value { hi } else { lo }, holds)
                 })
                 .collect();
-            self.meet_in(next, budget, refuted)
+            self.meet_in(next, depth + 1, budget, refuted)
         });
         if !met {
             refuted.insert(all);
@@ -472,18 +494,22 @@ impl Bools {
         let Some(&a) = self.ids.get(&atom) else {
             return true;
         };
-        self.ignores_in(b, a, unless, &mut HashSet::new())
+        self.ignores_in(b, a, unless, 0, &mut HashSet::new())
     }
 
-    fn ignores_in(&self, b: Bool, a: u32, g: Bool, seen: &mut HashSet<(Bool, Bool)>) -> bool {
+    fn ignores_in(&self, b: Bool, a: u32, g: Bool, depth: u32, seen: &mut HashSet<(Bool, Bool)>) -> bool {
         let top = |x: Bool| self.nodes[x.0 as usize].0;
         // Variables grow downwards: below `a`'s level `b` has no `a`.
         if g == Bool::TRUE || top(b) > a || !seen.insert((b, g)) {
             return true;
         }
+        // Too deep to follow: not known to.
+        if depth >= MAX_DEPTH {
+            return false;
+        }
         if top(b) == a && top(g) > a {
             let (lo, hi) = self.split(b, a);
-            return self.same_unless(lo, hi, g, &mut HashSet::new());
+            return self.same_unless(lo, hi, g, 0, &mut HashSet::new());
         }
         let v = top(b).min(top(g));
         // `unless` itself turning on the atom: not followed.
@@ -491,22 +517,22 @@ impl Bools {
             return false;
         }
         let ((b0, b1), (g0, g1)) = (self.split(b, v), self.split(g, v));
-        self.ignores_in(b0, a, g0, seen) && self.ignores_in(b1, a, g1, seen)
+        self.ignores_in(b0, a, g0, depth + 1, seen) && self.ignores_in(b1, a, g1, depth + 1, seen)
     }
 
     /// Whether `x` and `y` agree in every lane where `g` does not hold.
-    fn same_unless(&self, x: Bool, y: Bool, g: Bool, seen: &mut HashSet<(Bool, Bool, Bool)>) -> bool {
+    fn same_unless(&self, x: Bool, y: Bool, g: Bool, depth: u32, seen: &mut HashSet<(Bool, Bool, Bool)>) -> bool {
         if g == Bool::TRUE || x == y || !seen.insert((x, y, g)) {
             return true;
         }
         let top = |x: Bool| self.nodes[x.0 as usize].0;
         let v = top(x).min(top(y)).min(top(g));
-        if v == TERMINAL {
-            // Two different constants, and `g` is false.
+        if v == TERMINAL || depth >= MAX_DEPTH {
+            // Two different constants, and `g` is false (or too deep to tell).
             return false;
         }
         let ((x0, x1), (y0, y1), (g0, g1)) = (self.split(x, v), self.split(y, v), self.split(g, v));
-        self.same_unless(x0, y0, g0, seen) && self.same_unless(x1, y1, g1, seen)
+        self.same_unless(x0, y0, g0, depth + 1, seen) && self.same_unless(x1, y1, g1, depth + 1, seen)
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
@@ -527,8 +553,12 @@ impl Bools {
         if let Some(&r) = memo.get(&b) {
             return r;
         }
+        if !self.deeper() {
+            return Bool::FALSE;
+        }
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
+        self.depth -= 1;
         let r = if self.born[v as usize] >= from {
             self.or(lo, hi)
         } else {
@@ -549,6 +579,9 @@ impl Bools {
         if let Some(&r) = memo.get(&b) {
             return r;
         }
+        if !self.deeper() {
+            return Bool::FALSE;
+        }
         let decided = values.binary_search_by_key(&v, |&(v, _)| v).ok();
         let r = match decided {
             Some(i) => self.restrict(if values[i].1 { hi } else { lo }, values, memo),
@@ -558,6 +591,7 @@ impl Bools {
                 self.mk(v, l, h)
             }
         };
+        self.depth -= 1;
         // While only decided nodes were walked the walk is one path, which
         // meets no node twice: the table (and its allocation) can wait.
         if decided.is_none() || !memo.is_empty() {
@@ -1827,6 +1861,40 @@ mod tests {
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, wave64, 256).unwrap()
+    }
+
+    /// A diagram deeper than the walks may go is refused as one with too many nodes is, and what only looks at one
+    /// answers on the safe side; none of them runs out of stack.
+    #[test]
+    fn a_very_deep_condition_is_refused() {
+        // (Unoptimized frames are several times those of a release build, which needs less than 512 KiB.)
+        let on = std::thread::Builder::new().stack_size(8 << 20).spawn(refuse_deep).unwrap();
+        on.join().unwrap();
+    }
+
+    fn refuse_deep() {
+        let made = |atoms: u32| {
+            let mut b = Bools::new();
+            let all: Vec<Bool> = (0..atoms).map(|n| b.atom(Atom::Lane(Value(n)), 1)).collect();
+            // From the last atom up: one step of `ite` each.
+            let deep = all.iter().rev().fold(Bool::TRUE, |deep, &x| b.and(x, deep));
+            assert!(!b.overflow);
+            (b, deep)
+        };
+        let (mut b, small) = made(MAX_DEPTH - 1);
+        let not = b.not(small);
+        assert!(!b.overflow && b.not(not) == small);
+        let last = Atom::Lane(Value(2 * MAX_DEPTH - 1));
+        for walk in 0..3 {
+            let (mut b, deep) = made(2 * MAX_DEPTH);
+            assert!(b.meet(&[(deep, true)]) && !b.ignores(deep, last, Bool::FALSE));
+            match walk {
+                0 => drop(b.not(deep)),
+                1 => drop(b.forget(deep, 2, &mut Map::default())),
+                _ => drop(b.restrict(deep, &[(2 * MAX_DEPTH - 1, true)], &mut Map::default())),
+            }
+            assert!(b.overflow, "{walk}");
+        }
     }
 
     /// `ignores`: a condition that has an atom only together with a guard
