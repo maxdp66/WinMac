@@ -129,6 +129,13 @@ pub(super) fn queued() {
     waits.total += 1;
 }
 
+/// A queued screen pass was given back unmade: a draw queues it again.
+pub(super) fn unqueued() {
+    let mut waits = waits();
+    waits.total = waits.total.saturating_sub(1);
+    waits.made();
+}
+
 /// Screen passes queued so far (for the log).
 pub(super) fn total() -> u64 {
     waits().total

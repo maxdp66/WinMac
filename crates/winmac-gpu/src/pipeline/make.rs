@@ -475,6 +475,9 @@ fn cached_only(p: &Pending) -> bool {
 fn left_for_draw(p: &Arc<Pending>) {
     NOT_CACHED.fetch_add(1, Ordering::Relaxed);
     WAITING.fetch_sub(1, Ordering::Relaxed);
+    if p.screen {
+        screen::unqueued();
+    }
     p.taken.store(false, Ordering::Relaxed);
     p.queued.store(false, Ordering::Relaxed);
     if p.now.swap(false, Ordering::Relaxed) {
