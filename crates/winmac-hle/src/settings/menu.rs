@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::options::{Page, Target, When};
 use winmac_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use super::{Pick, State, file, save_choice, state};
+use super::{Pick, State, file, save_choices, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -515,9 +515,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    let saved = match save_choice(&s.path, &mut s.file, def, text) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    // The game keeps a choice that could not be written, and the next that
+    // is written takes it along.
+    s.unsaved.retain(|(other, _)| other.key != def.key);
+    s.unsaved.push((def, text));
+    let saved = match save_choices(&s.path, &mut s.file, &s.unsaved) {
+        Ok(()) => {
+            s.unsaved.clear();
+            format!("written to {}", s.path.display())
+        }
+        Err(e) => {
+            tracing::warn!("settings: {} not written ({e}); tried again with the next change", s.path.display());
+            format!("not written to {} ({e}), tried again with the next change", s.path.display())
+        }
     };
     super::ours(def.target, to.map(|i| def.choices[i].value));
     println!("settings       menu: {} {} -> {}, at once; {saved}", def.key, was, s.opts[o].text(to));
@@ -773,6 +783,7 @@ mod page_tests {
             file: file::File::parse("[dualsense]\ndualsense_resistance = 25%\n"),
             opts: vec![Opt { def, wanted: saved }],
             menu: Menu::default(),
+            unsaved: Vec::new(),
             drawn: true,
         };
         s.menu.route(true);
@@ -815,6 +826,7 @@ mod page_tests {
             file: file::File::parse(original),
             opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
             menu: Menu::default(),
+            unsaved: Vec::new(),
             drawn: true,
         };
         s.opts.push(Opt { def: &super::super::options::TEST_SPEAKER, wanted: None });
@@ -914,6 +926,7 @@ mod page_tests {
             file: file::File::parse(""),
             opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
             menu: Menu::default(),
+            unsaved: Vec::new(),
             drawn: true,
         };
         for native in [false, true] {
@@ -929,6 +942,42 @@ mod page_tests {
         }
     }
 
+    /// A choice that could not be written stays in use, and the file has it
+    /// after the next one that is written.
+    #[test]
+    fn a_choice_not_written_goes_with_the_next() {
+        let dir = std::env::temp_dir().join(format!("winmac-menu-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let find = |key: &str| SETTINGS.iter().position(|def| def.key == key).unwrap();
+        let (first, second) = (find("dualsense_scanner"), find("dualsense_speaker_level"));
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
+            menu: Menu::default(),
+            unsaved: Vec::new(),
+            drawn: true,
+        };
+        // No folder: the write fails.
+        change(&mut s, first, Some(0));
+        assert_eq!((s.opts[first].wanted, s.unsaved.len()), (Some(0), 1));
+        change(&mut s, first, Some(1));
+        assert_eq!(s.unsaved.len(), 1, "one entry a setting");
+        std::fs::create_dir_all(&dir).unwrap();
+        change(&mut s, second, Some(0));
+        assert!(s.unsaved.is_empty());
+        let file = file::File::parse(&std::fs::read_to_string(&s.path).unwrap());
+        for (o, pick) in [(first, 1), (second, 0)] {
+            let def = SETTINGS.iter().nth(o).unwrap();
+            let value = file.entries().find(|e| e.key == def.key).map(|e| e.value);
+            assert_eq!(value, Some(def.choices[pick].text), "{}", def.key);
+        }
+        for o in [first, second] {
+            change(&mut s, o, None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn hdr_rows_show_only_with_hdr_and_their_words_fit() {
         // No HDR10 output in a test: the page offers to turn it on from the next start, and nothing else.
@@ -937,6 +986,7 @@ mod page_tests {
             file: file::File::parse(""),
             opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
             menu: Menu::default(),
+            unsaved: Vec::new(),
             drawn: true,
         };
         let hdr = |def: &crate::settings::Setting| matches!(def.target, crate::settings::Target::Hdr(_));

@@ -122,6 +122,8 @@ struct State {
     file: file::File,
     opts: Vec<Opt>,
     menu: menu::Menu,
+    /// Choices in use that the file does not have: writing them failed.
+    unsaved: Vec<(&'static Setting, &'static str)>,
     /// Whether a panel shown is drawn in this run ([`load`]).
     drawn: bool,
 }
@@ -429,14 +431,16 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
 }
 
 /// A launcher edit or concurrent write can make the in-memory file stale.
-/// Apply only the changed F10 choice to the latest readable text on disk.
-fn save_choice(path: &Path, file: &mut file::File, def: &Setting, value: &str) -> std::io::Result<()> {
+/// Apply only the changed F10 choices to the latest readable text on disk.
+fn save_choices(path: &Path, file: &mut file::File, choices: &[(&Setting, &str)]) -> std::io::Result<()> {
     let previous = read_settings(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    for (def, value) in choices {
+        pending.set(def.key, value, def.page);
+    }
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
@@ -508,7 +512,7 @@ pub fn load(path: PathBuf, drawn: bool) {
         }
     );
     opts.push(Opt { def: &options::TEST_SPEAKER, wanted: None });
-    *state() = Some(State { path, file, opts, menu: menu::Menu::default(), drawn });
+    *state() = Some(State { path, file, opts, menu: menu::Menu::default(), unsaved: Vec::new(), drawn });
 }
 
 #[cfg(test)]
@@ -656,7 +660,7 @@ mod persist_tests {
         std::fs::write(&path, disk.text()).unwrap();
 
         // Now save an F10 choice for `target` using the stale in-memory file.
-        save_choice(&path, &mut stale_in_mem, target, target.choices[0].text).unwrap();
+        save_choices(&path, &mut stale_in_mem, &[(target, target.choices[0].text)]).unwrap();
 
         let final_text = std::fs::read_to_string(&path).unwrap();
         let parsed = file::File::parse(&final_text);
