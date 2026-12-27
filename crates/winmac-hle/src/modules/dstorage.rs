@@ -852,11 +852,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         if let Some(into) = take_hold(&job.request) {
             winmac_gpu::mips::landed(into, result.is_ok());
         }
-        // `WINMAC_PAGER_ARENA`: a read into the
-        // allocator's arena has run; a block it named may go back.
-        if winmac_gpu::pager::on() && job.request.options & PAGE_DESTINATION == 0 && !job.request.destination.is_null() {
-            winmac_gpu::pager::read_finished(job.request.destination as usize, job.request.destination_size as usize);
-        }
+        read_over(&job.request);
         if super::read_stats::on() {
             super::read_stats::add(source_name(&job.request), u64::from(job.request.source_size));
         }
@@ -1367,6 +1363,15 @@ fn drop_unrun(command: Command) {
 fn drop_unrun_read(request: &Request) {
     if let Some(into) = take_hold(request) {
         winmac_gpu::mips::landed(into, false);
+    }
+    read_over(request);
+}
+
+/// `WINMAC_PAGER_ARENA`: a read into the allocator's arena, told of when it
+/// was enqueued, has run or never will; a block it named may go back.
+fn read_over(request: &Request) {
+    if winmac_gpu::pager::on() && request.options & PAGE_DESTINATION == 0 && !request.destination.is_null() {
+        winmac_gpu::pager::read_finished(request.destination as usize, request.destination_size as usize);
     }
 }
 
@@ -2235,18 +2240,21 @@ fn queried_state(at: usize, len: usize) -> Destination {
     if closed.is_empty() { Destination::Writable } else { Destination::ReadOnly(closed) }
 }
 
-/// Makes `regions` read-write; returns what to put back.
-fn open_for_write(regions: &[(usize, usize, u32)]) -> Vec<(usize, usize, u32)> {
+/// Makes `regions` read-write; returns what to put back. `None` if one
+/// cannot be (its memory went after the query), with the others put back.
+fn open_for_write(regions: &[(usize, usize, u32)]) -> Option<Vec<(usize, usize, u32)>> {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    regions
-        .iter()
-        .map(|&(at, len, protect)| {
-            let mut old = 0;
-            // SAFETY: committed title memory (just queried); its protection is put back after the copy.
-            unsafe { VirtualProtect(at as *const c_void, len, PAGE_READWRITE, &mut old) };
-            (at, len, if old != 0 { old } else { protect })
-        })
-        .collect()
+    let mut restore = Vec::with_capacity(regions.len());
+    for &(at, len, protect) in regions {
+        let mut old = 0;
+        // SAFETY: title memory, whose protection is put back after the copy; the call checks that it is committed.
+        if unsafe { VirtualProtect(at as *const c_void, len, PAGE_READWRITE, &mut old) } == 0 {
+            close_after_write(restore);
+            return None;
+        }
+        restore.push((at, len, if old != 0 { old } else { protect }));
+    }
+    Some(restore)
 }
 
 fn close_after_write(restore: Vec<(usize, usize, u32)>) {
@@ -2280,7 +2288,10 @@ fn into_destination_inner(
                 warn_once(&READ_ONLY_WARNED, at, len, "dstorage: a destination is read-only; written past its protection");
                 let mut data = vec![0; len];
                 let n = fill(&mut data)?;
-                let restore = open_for_write(&regions);
+                let Some(restore) = open_for_write(&regions) else {
+                    warn_once(&MISSING_WARNED, at, len, "dstorage: a destination could not be made writable; the request fails");
+                    return Err(INVALID_DATA);
+                };
                 // SAFETY: committed title memory of at least `len` bytes, writable until `restore` runs.
                 unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, n) };
                 close_after_write(restore);
