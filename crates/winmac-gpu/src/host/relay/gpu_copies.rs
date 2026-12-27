@@ -235,8 +235,13 @@ impl Copies {
                     COUNTS[R_LIST].fetch_add(1, Relaxed);
                     return false;
                 };
-                // SAFETY: title memory the copy reads, upload memory of `len` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, mapped, len) };
+                // SAFETY: new upload memory of `len` bytes, mapped for good.
+                let staged = unsafe { std::slice::from_raw_parts_mut(mapped, len) };
+                // A page the title gave back: the CPU copy takes the others.
+                if !crate::host::read_into(src as *const u8, staged) {
+                    COUNTS[R_LIST].fetch_add(1, Relaxed);
+                    return false;
+                }
                 From::Staged(upload, mapped as usize)
             }
         };
@@ -264,8 +269,10 @@ impl Copies {
             && kept.is_empty()
         {
             let n = len.min(VERIFY_MOST);
-            // SAFETY: title memory the copy just wrote.
-            kept.extend_from_slice(unsafe { std::slice::from_raw_parts(dst as *const u8, n) });
+            kept.resize(n, 0);
+            if !crate::host::read_into(dst as *const u8, kept) {
+                kept.clear();
+            }
         }
     }
 
