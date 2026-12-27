@@ -412,11 +412,27 @@ pub(crate) fn job(dest: u64, inputs: u64) -> Result<Job, Refusal> {
     Ok(job)
 }
 
+/// The most builds of one call and post-build asks of one build that are read: far above what a title gives, so
+/// that only a wrong count is cut.
+const MOST_BUILDS: u32 = 1 << 16;
+const MOST_ASKS: u32 = 1 << 10;
+
+/// `count`, cut to `most`; a cut is said.
+fn within(count: u32, most: u32, what: &str) -> u64 {
+    if count > most {
+        static CUT: AtomicU64 = AtomicU64::new(0);
+        if CUT.fetch_add(1, Ordering::Relaxed).is_multiple_of(1000) {
+            tracing::warn!(count, most, what, "raytracing: a count past what is read; the rest is left out");
+        }
+    }
+    u64::from(count.min(most))
+}
+
 /// The jobs of `count` descriptions `step` bytes apart at `descs`: a destination at +0, the
 /// inputs at +8. A refused one is counted and ends the structure at its destination.
 fn jobs(list: usize, count: u32, descs: *const u8, step: u64) -> Vec<Job> {
     let mut jobs = Vec::new();
-    for i in 0..u64::from(count.min(4096)) {
+    for i in 0..within(count, MOST_BUILDS, "builds of one call") {
         let d = descs as u64 + i * step;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         match job(dest, d + 8) {
@@ -451,7 +467,7 @@ pub(crate) fn built(list: usize, n: u32, descs: *const u8) {
     // `WINMAC_METAL_RT=only`: the DLL does not answer the title's asks for a compacted size; the layer does,
     // for every description of the call, built or not: (the structure's name, where the answer goes).
     let asks: Vec<(u64, u64)> = if crate::mac_switches::metal_rt_only() {
-        (0..u64::from(n.min(4096)))
+        (0..within(n, MOST_BUILDS, "builds of one call"))
             .flat_map(|i| {
                 let d = descs as u64 + i * 80;
                 let dest = read::<u64>(d).unwrap_or(0);
@@ -603,7 +619,7 @@ pub(crate) fn prebuild_compared(inputs: u64, console: [u64; 3]) {
 fn post_asks(d: u64) -> Vec<u64> {
     let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
     let mut asks = Vec::new();
-    for p in 0..u64::from(n.min(16)) {
+    for p in 0..within(n, MOST_ASKS, "post-build asks of one build") {
         let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
         if dest == 0 {
             continue;
@@ -654,6 +670,13 @@ mod tests {
 
     fn at(bytes: &[u8]) -> u64 {
         bytes.as_ptr() as u64
+    }
+
+    #[test]
+    fn counts_are_cut_far_above_what_titles_give() {
+        assert_eq!(within(5000, MOST_BUILDS, "t"), 5000);
+        assert_eq!(within(17, MOST_ASKS, "t"), 17);
+        assert_eq!(within(u32::MAX, MOST_ASKS, "t"), 1024);
     }
 
     #[test]
