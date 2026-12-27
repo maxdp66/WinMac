@@ -1024,15 +1024,80 @@ pub fn restore_exe() {
 
 // ---- patch the mapped title image synchronously at image load ----
 
+/// The bytes the image mapped at `base` takes (`SizeOfImage`), if one with its headers in the first page is there.
+///
+/// # Safety
+/// `base` is a mapped page or more.
+#[cfg(any(windows, test))]
+unsafe fn mapped_size(base: usize) -> Option<usize> {
+    // SAFETY: the first page, by contract.
+    let head = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+    let u32_at = |at: usize| Some(u32::from_le_bytes(head.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
+    let pe = u32_at(0x3c)?;
+    if !head.starts_with(b"MZ") || head.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    u32_at(pe.checked_add(0x50)?)
+}
+
+/// Whether the `n` bytes at `rva` of the image at `base` lie in it, or in one of the blocks (address, bytes) of ours
+/// `beside` it, whose offsets from the image wrap when they lie below.
+#[cfg(any(windows, test))]
+fn readable(base: usize, size: usize, beside: &[(usize, usize)], rva: usize, n: usize) -> bool {
+    let at = base.wrapping_add(rva);
+    beside.iter().chain([&(base, size)]).any(|&(from, bytes)| at.checked_sub(from).and_then(|o| o.checked_add(n)).is_some_and(|end| end <= bytes))
+}
+
+/// Writes `list` into the image at `base`: every site is made writable before the first byte changes, so on an error
+/// the image is as it was.
+///
+/// # Safety
+/// The sites lie in the image mapped at `base`, and nothing runs or reads them meanwhile.
+#[cfg(windows)]
+unsafe fn write_patches(base: usize, list: &[Patch]) -> Result<(), String> {
+    // Sites may share a page: put back in the opposite order, each page ends as it began.
+    let put_back = |done: &[u32]| {
+        for ((at, _, new), &was) in list.iter().zip(done).rev() {
+            let mut old = 0u32;
+            // SAFETY: a site made writable below.
+            if unsafe { VirtualProtect(base.wrapping_add(*at) as *mut c_void, new.len(), was, &mut old) } == 0 {
+                eprintln!("uw: title code at {at:#x} stays writable: {}", std::io::Error::last_os_error());
+            }
+        }
+    };
+    let mut were = Vec::with_capacity(list.len());
+    for (at, _, new) in list {
+        let mut old = 0u32;
+        // SAFETY: the caller's promise.
+        if unsafe { VirtualProtect(base.wrapping_add(*at) as *mut c_void, new.len(), 0x40, &mut old) } == 0 {
+            let e = std::io::Error::last_os_error();
+            put_back(&were);
+            return Err(format!("title code at {at:#x} cannot be made writable ({e}); no ultrawide patches"));
+        }
+        were.push(old);
+    }
+    for (at, _, new) in list {
+        // SAFETY: writable now.
+        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), base.wrapping_add(*at) as *mut u8, new.len()) };
+    }
+    put_back(&were);
+    Ok(())
+}
+
 /// Applies the requested ultrawide / arbitrary-resolution patches synchronously
 /// to the title image mapped at `base`, before any title thread runs.
 #[cfg(windows)]
 pub fn apply_sync(base: usize, o: &Options) -> Result<usize, String> {
-    let read = |rva: usize, n: usize| -> Option<Vec<u8>> {
-        let ptr = base.wrapping_add(rva) as *const u8;
-        // SAFETY: `base` is the mapped title image and no title thread runs yet.
-        Some(unsafe { std::slice::from_raw_parts(ptr, n).to_vec() })
+    // SAFETY: `base` is the mapped title image.
+    let Some(size) = (unsafe { mapped_size(base) }) else {
+        return Err("image header does not look like a title executable".into());
     };
+    let read_in = |beside: &[(usize, usize)], rva: usize, n: usize| -> Option<Vec<u8>> {
+        // SAFETY: inside the mapped title image or memory of ours, and no title thread runs yet.
+        readable(base, size, beside, rva, n)
+            .then(|| unsafe { std::slice::from_raw_parts(base.wrapping_add(rva) as *const u8, n).to_vec() })
+    };
+    let read = |rva: usize, n: usize| read_in(&[], rva, n);
     let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else {
         return Err("image header does not look like a title executable".into());
     };
@@ -1066,7 +1131,9 @@ pub fn apply_sync(base: usize, o: &Options) -> Result<usize, String> {
         || full_render_scale(&read).is_some_and(|p| p.is_empty());
     let mut extra = memory_only(o, hud_at, pages_at);
     extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
-    let extra_bad = differing(&extra, &read);
+    // Some of these go into the memory taken beside the title.
+    let beside: Vec<_> = [hud_mem.map(|m| (m, HUD_MEM)), pages_mem.map(|m| (m, PAGES_MEM))].into_iter().flatten().collect();
+    let extra_bad = differing(&extra, &|rva, n| read_in(&beside, rva, n));
     let list = patch_list(o, &read).map(|mut l| {
         if extra_bad.is_empty() {
             l.extend(extra);
@@ -1078,22 +1145,23 @@ pub fn apply_sync(base: usize, o: &Options) -> Result<usize, String> {
         }
         l
     });
-    match list {
+    let extra_in = list.is_ok() && extra_bad.is_empty();
+    let applied = match list {
         Ok(list) => {
             tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
-            for (at, _, new) in &list {
-                let (to, mut old) = (base.wrapping_add(*at), 0u32);
-                // SAFETY: `base` is the mapped title image; every site was checked above and no title thread runs yet.
-                unsafe {
-                    VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
-                    std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
-                    VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
-                }
-            }
-            Ok(list.len())
+            // SAFETY: `base` is the mapped title image; every site was checked above and no title thread runs yet.
+            unsafe { write_patches(base, &list) }.map(|()| list.len())
         }
         Err(bad) => Err(format!("title code differs at {}; no ultrawide patches", offsets(&bad))),
+    };
+    // Memory beside the title that no patch names.
+    if applied.is_err() || !extra_in {
+        for mem in [hud_mem, pages_mem].into_iter().flatten() {
+            // SAFETY: our own allocation of above, which nothing was told of.
+            unsafe { VirtualFree(mem as *mut c_void, 0, 0x8000) }; // release
+        }
     }
+    applied
 }
 
 #[cfg(not(windows))]
@@ -1103,6 +1171,63 @@ pub fn apply_sync(_base: usize, _o: &Options) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_images_size_is_read_from_a_header_in_its_first_page() {
+        let mut img = vec![0u8; 0x1000];
+        // SAFETY: a page of ours.
+        let size = |img: &[u8]| unsafe { super::mapped_size(img.as_ptr() as usize) };
+        assert_eq!(size(&img), None);
+        img[..2].copy_from_slice(b"MZ");
+        img[0x3c] = 0x80;
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0xd0..0xd4].copy_from_slice(&0x5000u32.to_le_bytes());
+        assert_eq!(size(&img), Some(0x5000));
+        for pe in [0xffeu32, 0x1000, u32::MAX] {
+            img[0x3c..0x40].copy_from_slice(&pe.to_le_bytes());
+            assert_eq!(size(&img), None);
+        }
+    }
+
+    /// The HUD's code goes into memory beside the title, above it or below: it is read there as the title is.
+    #[test]
+    fn memory_beside_the_title_is_read_too() {
+        let (base, size) = (0x1_4000_0000usize, 0x10_0000usize);
+        let (below, above) = (base - 0x20_0000, base + size + 0x1_0000);
+        let beside = [(below, 0x1000), (above, 0x1000)];
+        for block in [below, above] {
+            let rva = block.wrapping_sub(base);
+            assert!(super::readable(base, size, &beside, rva, 0x1000));
+            assert!(!super::readable(base, size, &beside, rva, 0x1001) && !super::readable(base, size, &[], rva, 1));
+        }
+        assert!(super::readable(base, size, &beside, 0, size) && super::readable(base, size, &beside, size - 1, 1));
+        for (rva, n) in [(size, 1), (size - 1, 2), (0, usize::MAX), (usize::MAX, 1)] {
+            assert!(!super::readable(base, size, &beside, rva, n), "{rva:#x} {n:#x}");
+        }
+    }
+
+    /// Two sites of one page and one that is no memory: nothing is written; without the last one all are, and the page
+    /// has its protection again.
+    #[cfg(windows)]
+    #[test]
+    fn patches_are_written_all_or_none() {
+        // SAFETY: a page of our own, read and patched only here.
+        unsafe {
+            let base = super::VirtualAlloc(std::ptr::null_mut(), 0x1000, 0x3000, 0x04) as usize;
+            assert_ne!(base, 0);
+            let mut old = 0;
+            assert_ne!(super::VirtualProtect(base as *mut _, 0x1000, 0x20, &mut old), 0);
+            let mut list = vec![(0x10, vec![0; 2], vec![1, 2]), (0x20, vec![0; 1], vec![3]), (0usize.wrapping_sub(base), vec![0], vec![4])];
+            let bytes = || std::slice::from_raw_parts(base as *const u8, 0x30).to_vec();
+            assert!(super::write_patches(base, &list).is_err());
+            assert_eq!(bytes(), [0; 0x30]);
+            list.pop();
+            super::write_patches(base, &list).unwrap();
+            assert_eq!((&bytes()[0x10..0x12], bytes()[0x20]), (&[1u8, 2][..], 3));
+            super::VirtualProtect(base as *mut _, 0x1000, 0x20, &mut old);
+            assert_eq!(old, 0x20);
+        }
+    }
+
     #[test]
     fn game_version_is_read_from_the_header_and_the_config() {
         let mut img = vec![0u8; 0x200];

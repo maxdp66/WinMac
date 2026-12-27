@@ -88,7 +88,9 @@ pub fn apply_to_image(
     game_dir: Option<PathBuf>,
     custom: Option<(u32, u32)>,
 ) -> Result<Applied, String> {
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("uw: cannot create {}: {e}", dir.display());
+    }
     let _ = sys::DIR.set(dir.clone());
     if let Some(game) = game_dir
         && std::env::var_os("WINMAC_GAME_DIR").is_none()

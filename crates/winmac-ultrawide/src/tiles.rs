@@ -309,9 +309,14 @@ pub unsafe extern "system" fn create_device(adapter: usize, params: usize, iid: 
             let mut old = 0u32;
             unsafe {
                 let slot = table.add(s);
-                VirtualProtect(slot as *mut c_void, 8, 0x04, &mut old);
+                if VirtualProtect(slot as *mut c_void, 8, 0x04, &mut old) == 0 {
+                    eprintln!("uw: a device method could not be taken over: {}", std::io::Error::last_os_error());
+                    continue;
+                }
                 *slot = new;
-                VirtualProtect(slot as *mut c_void, 8, old, &mut old);
+                if VirtualProtect(slot as *mut c_void, 8, old, &mut old) == 0 {
+                    eprintln!("uw: a device method's page stays writable: {}", std::io::Error::last_os_error());
+                }
             }
         }
         eprintln!("uw: lighting past 4096 px: watching the title's compute shaders");

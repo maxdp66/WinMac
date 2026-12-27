@@ -16,6 +16,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn SetEnvironmentVariableW(k: *const u16, v: *const u16) -> i32;
     pub fn VirtualAlloc(addr: *mut c_void, size: usize, ty: u32, protect: u32) -> *mut c_void;
+    pub fn VirtualFree(addr: *mut c_void, size: usize, ty: u32) -> i32;
     pub fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
 }
 
@@ -42,6 +43,10 @@ pub unsafe fn SetEnvironmentVariableW(_k: *const u16, _v: *const u16) -> i32 {
 #[cfg(not(windows))]
 pub unsafe fn VirtualAlloc(_addr: *mut c_void, _size: usize, _ty: u32, _protect: u32) -> *mut c_void {
     std::ptr::null_mut()
+}
+#[cfg(not(windows))]
+pub unsafe fn VirtualFree(_addr: *mut c_void, _size: usize, _ty: u32) -> i32 {
+    0
 }
 #[cfg(not(windows))]
 pub unsafe fn VirtualProtect(_addr: *mut c_void, _size: usize, _new: u32, _old: *mut u32) -> i32 {
