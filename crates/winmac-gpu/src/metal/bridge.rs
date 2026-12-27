@@ -703,6 +703,22 @@ pub(crate) fn memory_writable(at: usize, len: usize) -> Option<bool> {
     }
 }
 
+impl Bridge {
+    /// Whether the library's entries are the ones this build calls. Asked of [`Call::Init`], the first entry of
+    /// every library, with no version: it names its own and does nothing else. Before any other entry is called: an
+    /// older library's table is shorter than [`Call`].
+    fn same_abi(&self) -> Result<(), String> {
+        // SAFETY: all numbers and bytes.
+        let mut asked: InitArgs = unsafe { std::mem::zeroed() };
+        // SAFETY: the entry's struct.
+        unsafe { self.call(Call::Init, &mut asked) };
+        match asked.abi {
+            ABI => Ok(()),
+            other => Err(format!("the library has ABI {other} and this build {ABI}: rebuild both")),
+        }
+    }
+}
+
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
 /// `MemoryWineUnixFuncs`).
 #[cfg(windows)]
@@ -768,6 +784,7 @@ impl Bridge {
                 ));
             }
             let bridge = Bridge { handle, unix_call };
+            bridge.same_abi()?;
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }
@@ -805,6 +822,7 @@ impl Bridge {
             fn dlopen(filename: *const std::ffi::c_char, flag: i32) -> *mut c_void;
             fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
             fn dlerror() -> *const std::ffi::c_char;
+            fn dlclose(handle: *mut c_void) -> i32;
         }
 
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -858,9 +876,14 @@ impl Bridge {
             }
             let sym = dlsym(handle, c"__wine_unix_call_funcs".as_ptr());
             if sym.is_null() {
+                dlclose(handle);
                 return Err(format!("{} does not export __wine_unix_call_funcs", path.display()));
             }
             let bridge = Bridge { funcs: sym.cast::<DirectCall>() };
+            if let Err(e) = bridge.same_abi() {
+                dlclose(handle);
+                return Err(format!("{}: {e}", path.display()));
+            }
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }
