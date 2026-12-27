@@ -192,15 +192,20 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 // Where this packet belongs, from its time stamp (100 ns).
-                let at = (qpc - *first.get_or_insert(qpc)) * u64::from(RATE) / 10_000_000;
+                // One before the first, or not in order, adds no silence.
+                let at = qpc.saturating_sub(*first.get_or_insert(qpc)).saturating_mul(u64::from(RATE)) / 10_000_000;
                 if at > written + u64::from(RATE / 500) {
                     tracing::debug!(
                         ms = (at - written) * 1000 / u64::from(RATE),
                         "audio capture: nothing played"
                     );
-                    let silence = vec![0u8; (at - written) as usize * FRAME_BYTES];
-                    file.write_all(&silence)?;
-                    written = at;
+                    // A second at a time: the gap is as long as the title was quiet.
+                    let silence = vec![0u8; RATE as usize * FRAME_BYTES];
+                    while written < at {
+                        let frames = (at - written).min(u64::from(RATE));
+                        file.write_all(&silence[..frames as usize * FRAME_BYTES])?;
+                        written += frames;
+                    }
                 }
                 let bytes = frames as usize * FRAME_BYTES;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {

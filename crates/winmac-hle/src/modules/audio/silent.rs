@@ -41,6 +41,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX, CoTaskMemAlloc, STGM};
 use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{
     BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement,
@@ -329,9 +330,16 @@ fn request(params: *const PROPVARIANT) -> Result<Request> {
     if params.is_null() {
         return Err(E_POINTER.into());
     }
-    // SAFETY: the title passes a VT_BLOB holding the activation parameters.
-    let blob = unsafe { (&*params).Anonymous.Anonymous.Anonymous.blob };
-    if (blob.cbSize as usize) < size_of::<SpatialAudioObjectRenderStreamActivationParams>() {
+    // SAFETY: non-null; the variant's tag says that it holds a blob before
+    // the blob is read.
+    let blob = unsafe {
+        let variant = &(*params).Anonymous.Anonymous;
+        if variant.vt != VT_BLOB {
+            return Err(E_INVALIDARG.into());
+        }
+        variant.Anonymous.blob
+    };
+    if blob.pBlobData.is_null() || (blob.cbSize as usize) < size_of::<SpatialAudioObjectRenderStreamActivationParams>() {
         return Err(E_INVALIDARG.into());
     }
     // SAFETY: the blob is at least as big as the (packed) structure.
