@@ -55,8 +55,16 @@ function newId() {
 async function caller(request, env) {
   const raw = request.headers.get("x-winmac-install") ?? "";
   const install = INSTALL_ID.test(raw) ? await sha256(raw.toLowerCase()) : null;
-  const ip = await hmac(env.IP_SALT ?? "dev-salt", request.headers.get("cf-connecting-ip") ?? "local");
+  // Without the secret there is no address to store or limit by: a salt anyone can read would give the addresses away.
+  const ip = env.IP_SALT ? await hmac(env.IP_SALT, request.headers.get("cf-connecting-ip") ?? "local") : null;
   return { install, ip };
+}
+
+// What a write that stores or counts the caller's address answers while IP_SALT is not set.
+function unsalted(who) {
+  if (who.ip !== null) return null;
+  console.error("IP_SALT is not set: uploads, prefers and reports are refused");
+  return fail(503, "the server is not set up for this yet");
 }
 
 async function limited(env, ip) {
@@ -138,6 +146,8 @@ async function one(env, id, who) {
 }
 
 async function upload(request, env, who) {
+  const refused = unsalted(who);
+  if (refused) return refused;
   if (!who.install) return fail(400, "missing install id");
   if (await limited(env, who.ip)) return fail(429, "too many requests, try again in a minute");
   let body;
@@ -182,17 +192,21 @@ async function remove(env, id, who) {
 }
 
 async function prefer(env, id, who, on) {
+  const refused = unsalted(who);
+  if (refused) return refused;
   if (!who.install) return fail(400, "missing install id");
   if (await limited(env, who.ip)) return fail(429, "too many requests, try again in a minute");
   const exists = await env.DB.prepare(`SELECT owner FROM configs WHERE id = ? AND hidden = 0`).bind(id).first();
   if (!exists) return fail(404, "no such config");
   if (on && exists.owner === who.install) return fail(403, "you cannot prefer your own config");
   if (on) {
-    const net = await env.DB.prepare(`SELECT COUNT(*) AS n FROM prefers WHERE config_id = ? AND ip = ? AND owner != ?`)
-      .bind(id, who.ip, who.install).first();
-    if ((net?.n ?? 0) >= PREFERS_PER_IP_PER_CONFIG) return fail(429, "this network already preferred this config");
-    await env.DB.prepare(`INSERT OR IGNORE INTO prefers (config_id, owner, ip, created_at) VALUES (?, ?, ?, ?)`)
-      .bind(id, who.install, who.ip, Math.floor(Date.now() / 1000)).run();
+    // Counted and added in one statement, so that requests at once cannot pass the limit together.
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO prefers (config_id, owner, ip, created_at)
+       SELECT ?1, ?2, ?3, ?4 WHERE (SELECT COUNT(*) FROM prefers WHERE config_id = ?1 AND ip = ?3) < ?5`)
+      .bind(id, who.install, who.ip, Math.floor(Date.now() / 1000), PREFERS_PER_IP_PER_CONFIG).run();
+    const added = await env.DB.prepare(`SELECT 1 FROM prefers WHERE config_id = ? AND owner = ?`).bind(id, who.install).first();
+    if (!added) return fail(429, "this network already preferred this config");
   } else {
     await env.DB.prepare(`DELETE FROM prefers WHERE config_id = ? AND owner = ?`).bind(id, who.install).run();
   }
@@ -203,6 +217,8 @@ async function prefer(env, id, who, on) {
 }
 
 async function report(request, env, id, who) {
+  const refused = unsalted(who);
+  if (refused) return refused;
   if (!who.install) return fail(400, "missing install id");
   if (await limited(env, who.ip)) return fail(429, "too many requests, try again in a minute");
   let reason = "";
@@ -255,9 +271,13 @@ async function hideScene(env, id) {
   return r.meta.changes ? json({ hidden: id }) : fail(404, "no such scene");
 }
 
-function admin(request, env) {
-  const auth = request.headers.get("authorization") ?? "";
-  return env.ADMIN_KEY && auth === `Bearer ${env.ADMIN_KEY}`;
+async function admin(request, env) {
+  if (!env.ADMIN_KEY) return false;
+  // Digests, compared to the end: the time taken says nothing about the key.
+  const [given, key] = await Promise.all([request.headers.get("authorization") ?? "", `Bearer ${env.ADMIN_KEY}`].map(sha256));
+  let differs = 0;
+  for (let i = 0; i < key.length; i++) differs |= given.charCodeAt(i) ^ key.charCodeAt(i);
+  return differs === 0;
 }
 
 async function moderate(request, env, id) {
@@ -304,7 +324,7 @@ export default {
       const at = path.match(/^\/v1\/(admin\/)?scenes(?:\/([a-z0-9-]{1,40}))?$/);
       if (at) {
         const [, isAdmin, id] = at;
-        if (isAdmin && !admin(request, env)) return fail(401, "admin key required");
+        if (isAdmin && !(await admin(request, env))) return fail(401, "admin key required");
         if (isAdmin && !id && request.method === "POST") return addScene(request, env);
         if (isAdmin && id && request.method === "DELETE") return hideScene(env, id);
         if (!isAdmin && request.method === "GET") return id ? scene(env, id) : scenes(env);
@@ -313,7 +333,7 @@ export default {
       if (!m) return fail(404, "not found");
       const [, isAdmin, id, action] = m;
       if (isAdmin) {
-        if (!admin(request, env)) return fail(401, "admin key required");
+        if (!(await admin(request, env))) return fail(401, "admin key required");
         return id && request.method === "POST" && !action ? moderate(request, env, id) : fail(404, "not found");
       }
       if (!id && !action) {

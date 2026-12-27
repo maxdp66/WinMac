@@ -1,6 +1,6 @@
 #!/bin/bash
 # End-to-end check of the community API against a running server with the seeds loaded and
-# ADMIN_KEY=test-admin, BLOCKED_TERMS=foo,bar in .dev.vars: npx wrangler dev --port 8799, then test/api.sh
+# ADMIN_KEY=test-admin, IP_SALT=test-salt, BLOCKED_TERMS=foo,bar in .dev.vars: npx wrangler dev --port 8799, then test/api.sh
 B=${1:-http://127.0.0.1:8799}
 A=11111111-1111-4111-8111-111111111111; C=22222222-2222-4222-8222-222222222222
 j() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)"; }
@@ -30,6 +30,11 @@ ok "$(curl -s -X PUT "$B/v1/configs/$id/prefer" -H "x-winmac-install: $C" | j 'd
 ok "$(curl -s "$B/v1/configs/$id" -H "x-winmac-install: $C" | j 'd["preferred"], d["mine"]')" "True False" "preferred flag for the preferring install"
 ok "$(curl -s "$B/v1/configs?sort=preferred" | j 'd["configs"][0]["id"]')" "$id" "most preferred first"
 ok "$(curl -s -X DELETE "$B/v1/configs/$id/prefer" -H "x-winmac-install: $C" | j 'd["prefers"]')" 0 "prefer taken back"
+# Eight installs of one network at once: no more than three count.
+for n in 1 2 3 4 5 6 7 8; do
+  curl -s -o /dev/null -w '%{http_code}\n' -X PUT "$B/v1/configs/$id/prefer" -H "x-winmac-install: $n$n$n$n$n$n$n$n-3333-4333-8333-333333333333" &
+done | sort | uniq -c | tr -s ' \n' ' ' > "${TMPDIR:-/tmp}/prefers.$$"
+ok "$(cat "${TMPDIR:-/tmp}/prefers.$$")" " 3 200 5 429 " "three prefers a network, also at once"; rm -f "${TMPDIR:-/tmp}/prefers.$$"
 ok "$(curl -s "$B/v1/configs?sort=new" | j 'd["configs"][0]["id"]')" "$id" "newest first"
 ok "$(curl -s "$B/v1/configs?mine=1" -H "x-winmac-install: $A" | j 'len(d["configs"])')" 1 "mine lists only own"
 
