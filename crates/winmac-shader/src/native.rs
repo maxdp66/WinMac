@@ -134,6 +134,9 @@ const FSPX_RECORDS: usize = 0x18;
 const FSPX_RECORD: usize = 32;
 /// Unpacked blobs are a few KiB; refuse to allocate for absurd sizes.
 const MAX_UNPACKED: u64 = 16 << 20;
+/// What the native blobs of one part unpack to and the programs copied from them, together at most: entries may name
+/// the same blob and stages the same code.
+const MAX_PART: u64 = 64 << 20;
 
 /// Hardware shader stage a native program runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,7 +157,8 @@ impl HwStage {
     /// shaders, which run as one) have 8 system SGPRs first.
     pub fn user_sgpr(self, index: u8) -> u8 {
         match self {
-            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => index + 8,
+            // (An index past the SGPRs, from a malformed record, names none.)
+            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => index.saturating_add(8),
             HwStage::Vs | HwStage::Ps | HwStage::Cs => index,
         }
     }
@@ -435,6 +439,7 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         return Err(Malformed("implausible XDAT entry count"));
     }
     let mut out = Vec::new();
+    let mut room = MAX_PART;
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
         if u32_at(part, at)? != KIND_NATIVE {
@@ -443,7 +448,7 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         let offset = u32_at(part, at + 4)?.into();
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
+        out.extend(programs(&unpack(blob, &mut room)?, &mut room)?);
     }
     code_edit(&mut out);
     Ok(out)
@@ -604,7 +609,13 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     })
 }
 
-fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
+/// Takes `bytes` from what a part may still use ([`MAX_PART`]).
+fn take(room: &mut u64, bytes: u64) -> Result<(), ShaderError> {
+    *room = room.checked_sub(bytes).ok_or(Malformed("implausible size of all native programs"))?;
+    Ok(())
+}
+
+fn unpack(blob: &[u8], room: &mut u64) -> Result<Vec<u8>, ShaderError> {
     if blob.get(0..4) != Some(b"XBCH") {
         return Err(Malformed("native blob lacks XBCH magic"));
     }
@@ -616,6 +627,7 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     if unpacked > MAX_UNPACKED {
         return Err(Malformed("implausible XBCH unpacked size"));
     }
+    take(room, unpacked)?;
     let stream =
         bytes(blob, XBCH_HEADER as u64, packed).ok_or(Malformed("XBCH stream out of bounds"))?;
     let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(stream, unpacked as usize)
@@ -626,7 +638,7 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
-fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+fn programs(fssm: &[u8], room: &mut u64) -> Result<Vec<NativeProgram>, ShaderError> {
     if fssm.get(0..4) != Some(b"FSSM") {
         return Err(Malformed("native blob lacks FSSM magic"));
     }
@@ -650,6 +662,9 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
         let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
             .ok_or(Malformed("native code out of bounds"))?;
+        // The code's copy, and the tables' (an entry read is no larger than one stored).
+        let entries = u64::from(u32_at(record, RECORD_COUNTS)?) + u64::from(u32_at(record, RECORD_COUNTS + 4)?);
+        take(room, code.len() as u64 + ENTRY_SIZE * entries)?;
         let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
         if vgprs > 256 {
             return Err(Malformed("implausible VGPR count"));
@@ -799,7 +814,7 @@ fn vs_outputs(data: &[u8]) -> Result<Vec<VsOutput>, ShaderError> {
 }
 
 fn vs_io(data: &[u8]) -> Result<StageIo, ShaderError> {
-    let inputs = semantics(data, VS_INPUTS, 5, VS_INPUT_COUNT)?
+    let inputs: Vec<VsInput> = semantics(data, VS_INPUTS, 5, VS_INPUT_COUNT)?
         .as_chunks::<5>()
         .0
         .iter()
@@ -810,6 +825,10 @@ fn vs_io(data: &[u8]) -> Result<StageIo, ShaderError> {
             vgpr: e[3],
         })
         .collect();
+    // An input's four channels are in v[vgpr] and the three after it.
+    if inputs.iter().any(|i| i.vgpr > 252) {
+        return Err(Malformed("a vertex input past the last VGPR"));
+    }
     let outputs = vs_outputs(data)?;
     Ok(StageIo::Vs { inputs, outputs })
 }
@@ -944,6 +963,35 @@ pub(crate) mod tests {
             out.extend_from_slice(blob);
         }
         out
+    }
+
+    #[test]
+    fn many_entries_of_one_blob_are_refused() {
+        // One blob of 8 MiB (nearly all zeros, so small in the part), named by `n` entries.
+        let mut fssm = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        fssm.resize(8 << 20, 0);
+        let payload = (fssm.len() - FSSM_HEADER) as u64;
+        fssm[8..16].copy_from_slice(&payload.to_le_bytes());
+        let native = xbch(&fssm);
+        let named = |n: usize| {
+            let mut data = part(&vec![(KIND_NATIVE, &[][..]); n]);
+            let at = data.len() as u32;
+            for i in 0..n {
+                let entry = XDAT_OFFSET + 12 + 12 * i;
+                data[entry + 4..entry + 8].copy_from_slice(&at.to_le_bytes());
+                data[entry + 8..entry + 12].copy_from_slice(&(native.len() as u32).to_le_bytes());
+            }
+            data.extend_from_slice(&native);
+            native_programs(&data).map(|p| p.len())
+        };
+        assert_eq!(named(2).unwrap(), 2);
+        assert!(named(9).is_err());
+    }
+
+    #[test]
+    fn user_data_past_the_registers_names_none() {
+        assert_eq!(HwStage::Gs.user_sgpr(3), 11);
+        assert_eq!(HwStage::Gs.user_sgpr(250), 255);
     }
 
     #[test]

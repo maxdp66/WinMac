@@ -1964,6 +1964,10 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    // 32 bytes an element, all in the part.
+    if part.len().checked_sub(base).is_none_or(|left| count > left / 32) {
+        return Err(ShaderError::Malformed("more signature elements than the part holds"));
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let at = base + 32 * i;
@@ -2035,6 +2039,10 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
             }
         };
         let register = u32_at(part, at + 20)?;
+        // D3D12 has 32 registers in a signature and eight render targets.
+        if register != u32::MAX && register >= if kind == 16 { 8 } else { 32 } {
+            return Err(ShaderError::Malformed("a signature element past the last register"));
+        }
         out.push(container::SigElement {
             name: String::from_utf8_lossy(name).into_owned(),
             index: u32_at(part, at + 8)?,
@@ -2056,6 +2064,28 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// A signature part of one element `T` of system value `value` in `register`, saying it has `count`.
+    fn signature_part(count: u32, value: u32, register: u32) -> Vec<u8> {
+        let words = [count, 8, 0, 40, 0, value, 3, register, 0xf, 0];
+        let mut part: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        part.extend(*b"T\0");
+        part
+    }
+
+    #[test]
+    fn a_signature_is_bounded_by_its_part_and_the_registers() {
+        for (value, last) in [(0, 31), (64, 7)] {
+            let read = super::signature(&signature_part(1, value, last)).unwrap();
+            assert_eq!((read.len(), read[0].row), (1, Some(last)));
+            assert!(super::signature(&signature_part(1, value, last + 1)).is_err());
+        }
+        // The register of a value that has none.
+        assert_eq!(super::signature(&signature_part(1, 0, u32::MAX)).unwrap()[0].row, None);
+        for count in [2, 1 << 20, u32::MAX] {
+            assert!(super::signature(&signature_part(count, 0, 0)).is_err());
+        }
+    }
 
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {

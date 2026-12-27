@@ -158,6 +158,9 @@ pub fn with_root_signature(container: &[u8], rts0: &[u8]) -> Result<Vec<u8>, Str
         return Err("not a DXBC container of its stated size".into());
     }
     let count = word(28).ok_or("truncated container")?;
+    if count > (container.len() - 32) / 4 {
+        return Err("more parts than the container holds".into());
+    }
     let mut parts: Vec<([u8; 4], &[u8])> = Vec::with_capacity(count + 1);
     for i in 0..count {
         let at = word(32 + 4 * i).ok_or("truncated part table")?;
@@ -247,5 +250,8 @@ mod tests {
         assert_eq!(super::super::container::sign(&mut signed), Err("the container has no DXIL part or no HASH part".into()));
         assert_ne!(&out[4..20], &container[4..20]);
         assert!(with_root_signature(b"nope", b"x").is_err());
+        let mut many = container.clone();
+        many[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(with_root_signature(&many, b"x").is_err());
     }
 }
