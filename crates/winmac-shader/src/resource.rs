@@ -176,6 +176,38 @@ pub fn track(
             .collect(),
         ..Resources::default()
     };
+    // Scalar loads first: a descriptor may come from a load in a block that
+    // lies after its own in the code.
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let address = match &inst.fields {
+                Fields::Smem {
+                    base,
+                    offset,
+                    soffset,
+                    ..
+                } if !inst.name().starts_with("s_buffer_")
+                    && (inst.name().contains("_load_") || inst.name().contains("_store_")) =>
+                {
+                    t.smem_address(inst, base, *offset, soffset)
+                }
+                Fields::Flat {
+                    addr,
+                    saddr,
+                    offset,
+                    ..
+                } if inst.name().starts_with("global_") => {
+                    t.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+                }
+                _ => continue,
+            };
+            let address = address.map_err(|what| ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what,
+            })?;
+            out.scalar.push(((b, i), address));
+        }
+    }
     // Group accesses in the same loop so a shared mask can select several
     // descriptors together.
     let mut first_lane_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
@@ -231,26 +263,6 @@ pub fn track(
                 Fields::Buffer { .. } => {}
                 Fields::Smem { base, .. } if inst.name().starts_with("s_buffer_") => {
                     descriptor(base, Role::Resource)?;
-                }
-                Fields::Smem {
-                    base,
-                    offset,
-                    soffset,
-                    ..
-                } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
-                    let address = t.smem_address(inst, base, *offset, soffset).map_err(fail)?;
-                    out.scalar.push((site, address));
-                }
-                Fields::Flat {
-                    addr,
-                    saddr,
-                    offset,
-                    ..
-                } if inst.name().starts_with("global_") => {
-                    let address = t
-                        .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
-                        .map_err(fail)?;
-                    out.scalar.push((site, address));
                 }
                 _ => {}
             }
@@ -554,7 +566,8 @@ impl<'a> Tracer<'a> {
         if self.layout[param].user_data >= 16 && self.stage == HwStage::Cs {
             return self.first_spilled.get(&(param, dword)).copied();
         }
-        let reg = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + dword as u8);
+        let first = self.stage.user_sgpr(self.layout[param].user_data);
+        let reg = Reg::S(first.checked_add(u8::try_from(dword).ok()?)?);
         self.p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1)
     }
 
