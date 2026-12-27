@@ -3629,8 +3629,40 @@ struct ShadowTyped {
     /// What it copies, for `WINMAC_METAL_SHADOW_REFRESH`: the title's bytes (address and length), where they go
     /// (the CPU address of its piece of the buffer) and the fourth word of a widened RGB32 element.
     source: ShadowSource,
+    /// Whether the title's bytes were ever read into it: until then it holds zeros, and a submission tries again
+    /// ([`refill_shadows`]).
+    filled: std::sync::atomic::AtomicBool,
     /// The heap slots that show it ([`ShadowHold`]); nothing counts in it unless [`shadow_uses_on`].
     uses: Arc<ShadowUse>,
+}
+
+impl ShadowTyped {
+    /// Copies the title's bytes in, if they can be read; whether they could.
+    fn fill(&self, tmp: &mut Vec<u8>) -> bool {
+        let (address, len, cpu, widen) = self.source;
+        let filled = fill_shadow_typed(address, len, cpu, widen, tmp);
+        if filled {
+            self.filled.store(true, Ordering::Relaxed);
+        }
+        filled
+    }
+}
+
+/// Shadows no title bytes were read into yet, or more (counted again by [`refill_shadows`]).
+static SHADOWS_UNFILLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Once a frame, before a submission: tries the shadows again whose memory could not be read when they were made.
+fn refill_shadows(frame: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    if SHADOWS_UNFILLED.load(Ordering::Relaxed) == 0 || LAST.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+    let mut tmp = Vec::new();
+    let unfilled = guard.iter().flatten().flat_map(|(_, shadows)| shadows.values());
+    let left = unfilled.filter(|s| !s.filled.load(Ordering::Relaxed) && !s.fill(&mut tmp)).count();
+    // Under the read lock: none is made meanwhile.
+    SHADOWS_UNFILLED.store(left, Ordering::Relaxed);
 }
 
 /// mac: how the shadow typed views are copied again from title memory (`WINMAC_METAL_SHADOW_REFRESH`, see
@@ -3769,8 +3801,7 @@ fn shadow_hold(s: &ShadowTyped) -> ShadowHold {
             _ => 4,
         };
         SHADOWS_AGAIN[bucket].fetch_add(1, Ordering::Relaxed);
-        let (address, len, cpu, widen) = s.source;
-        let _ = fill_shadow_typed(address, len, cpu, widen, &mut Vec::new());
+        s.fill(&mut Vec::new());
     }
     ShadowHold(s.uses.clone())
 }
@@ -4114,7 +4145,7 @@ fn shadow_typed_view(
         }
     };
     let mut tmp = Vec::new();
-    let _ = fill_shadow_typed(address, src_bytes as usize, cpu, widen_w, &mut tmp);
+    let filled = fill_shadow_typed(address, src_bytes as usize, cpu, widen_w, &mut tmp);
     let Some(v) = m.buffer_view(handle, offset as u64, texels, mtl_format, dst_elem_bytes) else {
         if let Some(h) = shadow_buf_gone(backing) {
             crate::metal::memory::bury(h);
@@ -4166,9 +4197,13 @@ fn shadow_typed_view(
             alloc_bytes: alloc_len,
             data_bytes: dst_bytes as usize,
             source: (address, src_bytes as usize, cpu, widen_w),
+            filled: std::sync::atomic::AtomicBool::new(filled),
             uses,
         },
     );
+    if !filled {
+        SHADOWS_UNFILLED.fetch_add(1, Ordering::Relaxed);
+    }
     SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
     SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
     SHADOW_TYPED_BYTES[0].fetch_add(alloc_len, Ordering::Relaxed);
@@ -4209,6 +4244,7 @@ pub(crate) fn refresh_shadow_typed() {
     if mode == ShadowRefresh::Shown {
         sweep_idle_shadows(crate::frame::current());
     }
+    refill_shadows(crate::frame::current());
     refresh_shadows(mode);
 }
 
@@ -4224,8 +4260,7 @@ fn refresh_shadows(mode: ShadowRefresh) {
         let mut tmp = Vec::new();
         for shadows in map.values() {
             for s in shadows.values() {
-                let (address, len, cpu, widen) = s.source;
-                let _ = fill_shadow_typed(address, len, cpu, widen, &mut tmp);
+                s.fill(&mut tmp);
             }
         }
         return;
