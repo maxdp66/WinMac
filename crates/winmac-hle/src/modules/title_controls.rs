@@ -205,6 +205,33 @@ mod image {
         at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
     }
 
+    /// The `T` (integers or bytes) the title has at `at`, or `None` if that is not readable. The input poll follows
+    /// the title's pointers while its own threads free and move what they lead to, so the copy is the kernel's,
+    /// which reports a page that is gone where a plain read would end the process. What it reads may still be old
+    /// or another object's: callers check it as they check every pointer.
+    fn peek<T: Copy>(at: u64) -> Option<T> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut value = std::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: the kernel checks the source; the destination is `T`'s own room.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                at as *const _,
+                value.as_mut_ptr().cast(),
+                size_of::<T>(),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: the call copied all of it, and any bytes are an integer or an array of bytes.
+        (ok != 0).then(|| unsafe { value.assume_init() })
+    }
+
+    /// [`peek`], for a pointer that looks like one.
+    fn pointer(at: u64) -> Option<u64> {
+        peek::<u64>(at).filter(|&to| ptr_ok(to))
+    }
+
     /// The mapped image's size, from its headers.
     fn image_size(base: usize) -> usize {
         // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, `SizeOfImage` at NT headers + 0x50.
@@ -375,7 +402,7 @@ mod image {
         }
         let last_map = LAST_MAP_US.load(Ordering::Relaxed);
         let map = last_map != 0 && now_us().saturating_sub(last_map) < MAP_LIVE_US;
-        // SAFETY: `base` is the verified image; every pointer is checked before it is read through.
+        // SAFETY: `base` is the verified image.
         let (playing, seat, wheel, unarmed) = unsafe {
             let playing = in_play(base);
             if playing && !map {
@@ -538,51 +565,78 @@ mod image {
         }
     }
 
+    /// The HUD manager's sorted table: where it is and how many entries of 16 bytes (hash, component) it has.
+    ///
+    /// # Safety
+    /// `base` is the verified image.
+    unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
+        // SAFETY: a `.data` global of the image.
+        let mgr = unsafe { ((base + UI_HUD_MGR) as *const u64).read_unaligned() };
+        if !ptr_ok(mgr) {
+            return None;
+        }
+        // The table's address, then its count.
+        let [entries, count] = peek::<[u64; 2]>(mgr + 0x20)?;
+        let count = usize::from(count as u16);
+        (ptr_ok(entries) && (1..=4096).contains(&count)).then_some((entries, count))
+    }
+
+    /// Entry `i` of the table at `entries`: its hash and component.
+    fn hud_entry(entries: u64, i: usize) -> Option<(u32, u64)> {
+        let [hash, comp] = peek::<[u64; 2]>(entries + (i * 16) as u64)?;
+        Some((hash as u32, comp))
+    }
+
+    /// Whether the HUD component at `comp` is of the standard kind and shown.
+    fn hud_shown(base: usize, comp: u64) -> Option<bool> {
+        if !ptr_ok(comp) {
+            return None;
+        }
+        let vtbl = pointer(comp)?;
+        if peek::<u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64 {
+            return None;
+        }
+        // Its visibility at 0x34, a word at 0x38 and a byte at 0x3a.
+        let fields = peek::<u64>(comp + 0x34)?;
+        if (fields >> 48) as u8 != 2 || (fields >> 32) as u16 != 0 {
+            return None;
+        }
+        Some(fields & 2 != 0 || fields & 1 == 0)
+    }
+
     /// The title shows its weapon / equipment wheel (the HUD manager's `hud_quick_select`).
     ///
     /// # Safety
     /// `base` is the verified image.
     unsafe fn wheel_shown(base: usize) -> bool {
         const HASH: u32 = joaat(b"hud_quick_select");
-        // SAFETY: the HUD manager and its sorted table, each pointer checked before it is read through.
-        unsafe {
-            let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
-            if !ptr_ok(mgr) {
-                return false;
-            }
-            let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-            let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
-            if !(1..=4096).contains(&count) || !ptr_ok(entries) {
-                return false;
+        /// Where the entry was last, looked at first: the search is a read a step.
+        static LAST: AtomicUsize = AtomicUsize::new(0);
+        let shown = || {
+            // SAFETY: the caller's promise.
+            let (entries, count) = unsafe { hud_table(base) }?;
+            let last = LAST.load(Ordering::Relaxed);
+            if last < count
+                && let Some((HASH, comp)) = hud_entry(entries, last)
+            {
+                return hud_shown(base, comp);
             }
             let (mut lo, mut hi) = (0usize, count);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let entry = entries + (mid * 16) as u64;
-                match (entry as *const u32).read_unaligned().cmp(&HASH) {
+                let (hash, comp) = hud_entry(entries, mid)?;
+                match hash.cmp(&HASH) {
                     std::cmp::Ordering::Less => lo = mid + 1,
                     std::cmp::Ordering::Greater => hi = mid,
                     std::cmp::Ordering::Equal => {
-                        let comp = ((entry + 8) as *const u64).read_unaligned();
-                        if !ptr_ok(comp) {
-                            return false;
-                        }
-                        let vtbl = (comp as *const u64).read_unaligned();
-                        if !ptr_ok(vtbl)
-                            || ((vtbl + 0x28) as *const u64).read_unaligned()
-                                != (base + HUD_STD_STATE_VFN) as u64
-                            || ((comp + 0x3a) as *const u8).read() != 2
-                            || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                        {
-                            return false;
-                        }
-                        let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                        return (vis & 2) != 0 || (vis & 1) == 0;
+                        LAST.store(mid, Ordering::Relaxed);
+                        return hud_shown(base, comp);
                     }
                 }
             }
-        }
-        false
+            None
+        };
+        shown().unwrap_or(false)
     }
 
     /// `WINMAC_HUD_LOG=1`: logs each HUD component the title starts or stops showing, by its name's hash (and the
@@ -602,35 +656,15 @@ mod image {
             b"camera", b"hud_camera", b"phone_hud", b"smartphone",
         ];
         let mut now = Vec::new();
-        // SAFETY: the HUD manager and its sorted table, each pointer checked before it is read through.
-        unsafe {
-            let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
-            if !ptr_ok(mgr) {
-                return;
-            }
-            let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-            let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
-            if !(1..=4096).contains(&count) || !ptr_ok(entries) {
-                return;
-            }
-            for i in 0..count {
-                let entry = entries + (i * 16) as u64;
-                let hash = (entry as *const u32).read_unaligned();
-                let comp = ((entry + 8) as *const u64).read_unaligned();
-                if !ptr_ok(comp) {
-                    continue;
-                }
-                let vtbl = (comp as *const u64).read_unaligned();
-                if !ptr_ok(vtbl) || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + HUD_STD_STATE_VFN) as u64 {
-                    continue;
-                }
-                if ((comp + 0x3a) as *const u8).read() != 2 || ((comp + 0x38) as *const u16).read_unaligned() != 0 {
-                    continue;
-                }
-                let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                if (vis & 2) != 0 || (vis & 1) == 0 {
-                    now.push(hash);
-                }
+        // SAFETY: the caller's promise.
+        let Some((entries, count)) = (unsafe { hud_table(base) }) else {
+            return;
+        };
+        for i in 0..count {
+            if let Some((hash, comp)) = hud_entry(entries, i)
+                && hud_shown(base, comp) == Some(true)
+            {
+                now.push(hash);
             }
         }
         let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -660,17 +694,8 @@ mod image {
         hash.wrapping_add(hash << 15)
     }
 
-    /// The component `comp_id` of entity `ent_idx` in a component table.
-    ///
-    /// # Safety
-    /// `map` and `pools` may be any values.
-    unsafe fn component(
-        ent_idx: usize,
-        stride: usize,
-        map: u64,
-        pools: u64,
-        comp_id: usize,
-    ) -> Option<u64> {
+    /// The component `comp_id` of entity `ent_idx` in a component table; `map` and `pools` may be any values.
+    fn component(ent_idx: usize, stride: usize, map: u64, pools: u64, comp_id: usize) -> Option<u64> {
         if ent_idx == INVALID_HANDLE_IDX as usize
             || !(1..=512).contains(&stride)
             || comp_id >= stride
@@ -679,22 +704,16 @@ mod image {
         {
             return None;
         }
-        // SAFETY: pointer-shaped tables, the component below the stride.
-        unsafe {
-            let slot = (map as *const u16)
-                .add(ent_idx * stride + comp_id)
-                .read_unaligned();
-            if slot == 0xffff {
-                return None;
-            }
-            let pool = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
-            let size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
-            if !ptr_ok(pool) || !(1..=0x4_0000).contains(&size) {
-                return None;
-            }
-            let comp = pool.checked_add(u64::from(slot).checked_mul(size)?)?;
-            ptr_ok(comp).then_some(comp)
+        let slot = peek::<u16>(map + ((ent_idx * stride + comp_id) * 2) as u64)?;
+        if slot == 0xffff {
+            return None;
         }
+        let [pool, size] = peek::<[u64; 2]>(pools + (comp_id * 16) as u64)?;
+        if !ptr_ok(pool) || !(1..=0x4_0000).contains(&size) {
+            return None;
+        }
+        let comp = pool.checked_add(u64::from(slot).checked_mul(size)?)?;
+        ptr_ok(comp).then_some(comp)
     }
 
     /// # Safety
@@ -704,18 +723,14 @@ mod image {
             return None;
         }
         // SAFETY: `.data` globals of the image.
-        unsafe {
-            let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-            let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
-            let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-            component(
-                (handle & INVALID_HANDLE_IDX) as usize,
-                stride,
-                map,
-                pools,
-                comp_id,
+        let (stride, map, pools) = unsafe {
+            (
+                ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize,
+                ((base + PED_COMP_MAP) as *const u64).read_unaligned(),
+                ((base + PED_COMP_POOLS) as *const u64).read_unaligned(),
             )
-        }
+        };
+        component((handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, comp_id)
     }
 
     /// # Safety
@@ -725,116 +740,107 @@ mod image {
         if idx == INVALID_HANDLE_IDX {
             return None;
         }
-        // SAFETY: the ped pool (a `.data` global), its fields pointer-checked.
-        unsafe {
-            let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
-            if !ptr_ok(pool) {
-                pool = ((base + ENTITY_POOL_PED) as *const u64).read_unaligned();
-            }
-            if !ptr_ok(pool) {
-                return None;
-            }
-            let storage = (pool as *const u64).read_unaligned();
-            let size = u64::from(((pool + 0x08) as *const u32).read_unaligned());
-            let flags = ((pool + 0x28) as *const u64).read_unaligned();
-            let mask = ((pool + 0x30) as *const u32).read_unaligned();
-            if !ptr_ok(storage) || !ptr_ok(flags) || mask == 0 || !(1..=0x4_0000).contains(&size) {
-                return None;
-            }
-            let flag = ((flags + u64::from(idx) * 4) as *const u32).read_unaligned();
-            if (flag & mask) != mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
-                return None;
-            }
-            let ped = storage.checked_add(u64::from(idx).checked_mul(size)?)?;
-            (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+        // SAFETY: `.data` globals of the image.
+        let pool = unsafe {
+            [PED_POOL, ENTITY_POOL_PED].into_iter().map(|at| ((base + at) as *const u64).read_unaligned())
         }
+        .find(|&pool| ptr_ok(pool))?;
+        // The storage, the element's size at 0x08, the flags at 0x28 and their mask at 0x30.
+        let [storage, size, _, _, _, flags, mask] = peek::<[u64; 7]>(pool)?;
+        let (size, mask) = (u64::from(size as u32), mask as u32);
+        if !ptr_ok(storage) || !ptr_ok(flags) || mask == 0 || !(1..=0x4_0000).contains(&size) {
+            return None;
+        }
+        let flag = peek::<u32>(flags + u64::from(idx) * 4)?;
+        if (flag & mask) != mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
+            return None;
+        }
+        let ped = storage.checked_add(u64::from(idx).checked_mul(size)?)?;
+        (entity_type(ped)? == ENTITY_TYPE_PED).then_some(ped)
     }
 
-    /// The vehicle the local player is in.
+    /// The type of the entity at `at`.
+    fn entity_type(at: u64) -> Option<u8> {
+        if ptr_ok(at) { peek::<u8>(at + 0x30) } else { None }
+    }
+
+    /// The handle of the entity at `at`, if it is of type `kind`.
+    fn entity_handle(at: u64, kind: u8) -> Option<u32> {
+        if entity_type(at)? != kind {
+            return None;
+        }
+        peek::<u32>(at + 0x9c)
+    }
+
+    /// The vehicle the local player is in, and its handle.
     ///
     /// # Safety
-    /// `base` is the verified image; `player` a checked pointer.
-    unsafe fn vehicle_of(base: usize, player: u64) -> Option<u64> {
-        // SAFETY: the player checked a ped, then its vehicle components.
-        unsafe {
-            if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+    /// `base` is the verified image; `player` may be any value.
+    unsafe fn vehicle_of(base: usize, player: u64) -> Option<(u64, u32)> {
+        let handle = entity_handle(player, ENTITY_TYPE_PED)?;
+        let vehicle = |at: u64| {
+            let veh = peek::<u64>(at)?;
+            Some((veh, entity_handle(veh, ENTITY_TYPE_VEHICLE)?))
+        };
+        // SAFETY: the caller's promise.
+        let of = |comp_id| unsafe { ped_component(base, handle, comp_id) };
+        let main = || {
+            let comp = of(PED_COMP_VEHICLE)?;
+            if peek::<u32>(comp + 0x10)? & PED_IN_VEHICLE_BIT == 0 {
                 return None;
             }
-            let handle = ((player + 0x9c) as *const u32).read_unaligned();
-            let is_vehicle =
-                |veh: u64| ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE;
-            if let Some(comp) = ped_component(base, handle, PED_COMP_VEHICLE) {
-                let veh = ((comp + 0x898) as *const u64).read_unaligned();
-                if ((comp + 0x10) as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT != 0
-                    && is_vehicle(veh)
-                {
-                    return Some(veh);
-                }
+            vehicle(comp + 0x898)
+        };
+        let other = || {
+            let comp = of(PED_COMP_VEH_ALT)?;
+            if peek::<u8>(comp + 0xdb2)? & 1 == 0 {
+                return None;
             }
-            if let Some(comp) = ped_component(base, handle, PED_COMP_VEH_ALT)
-                && ((comp + 0xdb2) as *const u8).read() & 1 != 0
-            {
-                let veh = ((comp + 0xda0) as *const u64).read_unaligned();
-                if is_vehicle(veh) {
-                    return Some(veh);
-                }
-            }
-            None
-        }
+            vehicle(comp + 0xda0)
+        };
+        main().or_else(other)
     }
 
-    /// # Safety
-    /// `base` is the verified image; `veh` a checked vehicle.
-    unsafe fn is_driver(base: usize, veh: u64, player: u64) -> bool {
-        // SAFETY: the vehicle's seat component from the registry, then its driver's ped.
-        unsafe {
-            let handle = ((veh + 0x9c) as *const u32).read_unaligned();
-            if (handle & 0x003e_0000) != 0x0004_0000 {
-                return false;
-            }
-            let reg = base
-                + GLOBAL_COMP_REGISTRY
-                + ((handle >> 17) & 0x1f) as usize * GLOBAL_COMP_REG_STRIDE;
-            let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
-            let comp_slot = ((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8).read() as usize;
-            if comp_slot == 0xff {
-                return false;
-            }
-            let map = ((reg + 0x20) as *const u64).read_unaligned();
-            let pools = ((reg + 0x30) as *const u64).read_unaligned();
-            let Some(seats) = component(
-                (handle & INVALID_HANDLE_IDX) as usize,
-                stride,
-                map,
-                pools,
-                comp_slot,
-            ) else {
-                return false;
-            };
-            let mgr = seats + 0x40;
-            let driver = (mgr as *const u8).read() as usize;
-            if driver > 0x0f {
-                return false;
-            }
-            let ped = ((mgr + 0x44 + (driver * 4) as u64) as *const u32).read_unaligned();
-            ped_from_pool(base, ped) == Some(player)
-        }
-    }
-
-    /// Planes and helicopters keep the on-foot keys.
+    /// Whether `player` drives the vehicle of `handle`: the vehicle's seat component from the registry, then its
+    /// driver's ped.
     ///
     /// # Safety
-    /// `veh` is a checked vehicle.
-    unsafe fn is_aircraft(veh: u64) -> bool {
-        // SAFETY: the vehicle's model info, pointer-checked.
-        unsafe {
-            let info = ((veh + 0x20) as *const u64).read_unaligned();
-            if !ptr_ok(info) || ((info + 0x99) as *const u8).read() & 0x07 != 5 {
-                return false;
-            }
-            let kind = ((info + 0x1dc) as *const u32).read_unaligned();
-            kind <= 6 && (0x62u32 >> kind) & 1 != 0
+    /// `base` is the verified image.
+    unsafe fn is_driver(base: usize, handle: u32, player: u64) -> Option<bool> {
+        if (handle & 0x003e_0000) != 0x0004_0000 {
+            return None;
         }
+        let reg = base + GLOBAL_COMP_REGISTRY + ((handle >> 17) & 0x1f) as usize * GLOBAL_COMP_REG_STRIDE;
+        // SAFETY: the registry is `.data` of the image.
+        let (stride, comp_slot, map, pools) = unsafe {
+            (
+                ((reg + 0x14) as *const u32).read_unaligned() as usize,
+                ((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8).read() as usize,
+                ((reg + 0x20) as *const u64).read_unaligned(),
+                ((reg + 0x30) as *const u64).read_unaligned(),
+            )
+        };
+        if comp_slot == 0xff {
+            return None;
+        }
+        let mgr = component((handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, comp_slot)? + 0x40;
+        let driver = peek::<u8>(mgr)?;
+        if driver > 0x0f {
+            return None;
+        }
+        let ped = peek::<u32>(mgr + 0x44 + u64::from(driver) * 4)?;
+        // SAFETY: the caller's promise.
+        Some(unsafe { ped_from_pool(base, ped) }? == player)
+    }
+
+    /// Whether the vehicle at `veh` is a plane or helicopter, which keep the on-foot keys (its model's info).
+    fn is_aircraft(veh: u64) -> Option<bool> {
+        let info = pointer(veh + 0x20)?;
+        if peek::<u8>(info + 0x99)? & 0x07 != 5 {
+            return Some(false);
+        }
+        let kind = peek::<u32>(info + 0x1dc)?;
+        Some(kind <= 6 && (0x62u32 >> kind) & 1 != 0)
     }
 
     /// The player at the controls of a vehicle: `Some(true)` an aircraft's.
@@ -842,30 +848,54 @@ mod image {
     /// # Safety
     /// `base` is the verified image.
     unsafe fn seat(base: usize) -> Option<bool> {
-        // SAFETY: the local player, each pointer checked before it is read through.
+        // SAFETY: a `.data` global of the image, and the caller's promise.
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                return None;
-            }
-            let veh = vehicle_of(base, player)?;
-            is_driver(base, veh, player).then(|| is_aircraft(veh))
+            let (veh, handle) = vehicle_of(base, player)?;
+            is_driver(base, handle, player)?.then(|| is_aircraft(veh).unwrap_or(false))
         }
     }
 
+    /// Whether the local player's weapon component names no weapon.
+    ///
     /// # Safety
     /// `base` is the verified image.
     unsafe fn unarmed(base: usize) -> bool {
-        // SAFETY: the local player's weapon component, pointer-checked.
-        unsafe {
+        // SAFETY: a `.data` global of the image, and the caller's promise.
+        let weapon = || unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
-                return false;
-            }
-            let handle = ((player + 0x9c) as *const u32).read_unaligned();
-            ped_component(base, handle, PED_COMP_WEAPON).is_some_and(|comp| {
-                ((comp + 0x1714) as *const u32).read_unaligned() == WEAPON_UNARMED_HASH
-            })
+            let comp = ped_component(base, entity_handle(player, ENTITY_TYPE_PED)?, PED_COMP_WEAPON)?;
+            peek::<u32>(comp + 0x1714)
+        };
+        weapon() == Some(WEAPON_UNARMED_HASH)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A pointer to memory that is gone is no value, not a fault.
+        #[test]
+        fn memory_that_is_gone_reads_as_nothing() {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            // SAFETY: a fresh page, written while mapped.
+            let at = unsafe {
+                let at = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                assert!(!at.is_null());
+                at.cast::<u64>().write(0x1234_5678);
+                at as u64
+            };
+            assert_eq!(peek::<u64>(at), Some(0x1234_5678));
+            assert_eq!(pointer(at), Some(0x1234_5678));
+            assert_eq!(pointer(at + 8), None, "null is no pointer");
+            // Never mapped, whatever other tests allocate.
+            let at = 0x1_0000_u64 - 0x1000;
+            assert_eq!(peek::<u64>(at), None);
+            assert_eq!(pointer(at), None);
+            assert_eq!(entity_type(0x7fff_ffff_0000), None);
+            assert_eq!(component(3, 8, 0x7fff_ffff_0000, 0x7fff_ffff_0000, 1), None);
         }
     }
 }
