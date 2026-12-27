@@ -704,6 +704,8 @@ pub(crate) fn frame(frame: u64) {
     if placement == 0 {
         return;
     }
+    // Before the state's lock: [`reservation`] takes them in this order.
+    let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
     let c = &mut s.census;
@@ -715,7 +717,7 @@ pub(crate) fn frame(frame: u64) {
         return;
     }
     c.said = frame;
-    census(s, frame, placement);
+    census(s, &ranges, frame, placement);
 }
 
 /// The line of what is shared, with the device's heap pools beside it
@@ -762,11 +764,10 @@ fn report(frame: u64) {
     );
 }
 
-fn census(s: &mut State, frame: u64, placement: u64) {
+fn census(s: &mut State, ranges: &[(usize, usize)], frame: u64, placement: u64) {
     let Some(m) = super::metal() else { return };
     let mib = |v: u64| v as f64 / (1 << 20) as f64;
-    let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner()).clone();
-    for &(from, to) in &ranges {
+    for &(from, to) in ranges {
         let Some(pages) = pool_pages(from, to) else {
             tracing::info!(frame, "metal alias pool census: the page table was busy");
             continue;
