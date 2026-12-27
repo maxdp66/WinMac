@@ -138,7 +138,7 @@ pub unsafe fn detour(
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+        crate::patch::protect_again(page, PAGE, PAGE_EXECUTE_READ);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
         pages[index].1 = used + SLOT;
         original.store(copy, Ordering::Release);
@@ -151,7 +151,7 @@ pub unsafe fn detour(
         entry[0] = 0xE9;
         entry[1..5].copy_from_slice(&jump.to_le_bytes());
         entry[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
+        crate::patch::protect_again(target, len, old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     tracing::trace!(
@@ -194,7 +194,7 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+        crate::patch::protect_again(page, PAGE, PAGE_EXECUTE_READ);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
     }
     pages[index].1 = used + SLOT;
@@ -243,7 +243,7 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
         bytes[0] = 0xE9;
         bytes[1..5].copy_from_slice(&jump.to_le_bytes());
         bytes[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
+        crate::patch::protect_again(target, len, old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     tracing::trace!(
@@ -310,7 +310,7 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
             return Err(DetourError::Protect(target));
         }
         std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
-        VirtualProtect(target as *const _, len, before, &mut before);
+        crate::patch::protect_again(target, len, before);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     Ok(())
@@ -389,7 +389,7 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
                 return Err(DetourError::Protect(page));
             }
             std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
-            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+            crate::patch::protect_again(page, PAGE, PAGE_EXECUTE_READ);
             FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
         }
         pages[index].1 = used + SLOT;

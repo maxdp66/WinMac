@@ -140,7 +140,7 @@ unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
     // SAFETY: writable now; see the caller's promise.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as _, bytes.len(), old, &mut old);
+        crate::patch::protect_again(at, bytes.len(), old);
         FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
     }
     Ok(())

@@ -1,5 +1,23 @@
 //! Small fixed patches to a title's code at known RVAs.
 
+/// Gives the `len` bytes at `at` the protection `was` they had before a
+/// write. One that fails is said: they stay writable, and still run.
+///
+/// # Safety
+/// `at..at + len` is mapped memory that may have the protection `was`.
+pub(crate) unsafe fn protect_again(at: usize, len: usize, was: u32) {
+    let mut old = 0;
+    // SAFETY: the caller's promise.
+    if unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, was, &mut old) } == 0 {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len,
+            error = %std::io::Error::last_os_error(),
+            "patched code stays writable: its protection could not be put back"
+        );
+    }
+}
+
 /// Replaces the bytes at `rva` of the image mapped at `base` with
 /// `replacement` if `original` is there, before any title thread runs.
 /// False if the bytes differ (another build) or the page could not be made
@@ -24,7 +42,7 @@ pub fn patch_code(base: u64, rva: u32, original: &[u8], replacement: &[u8]) -> b
             return false;
         }
         std::ptr::copy_nonoverlapping(replacement.as_ptr(), at, replacement.len());
-        VirtualProtect(at.cast(), original.len(), old, &mut old);
+        protect_again(at as usize, original.len(), old);
         FlushInstructionCache(GetCurrentProcess(), at.cast(), original.len());
     }
     true
