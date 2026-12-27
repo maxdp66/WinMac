@@ -203,6 +203,21 @@ fn seen_for(view: &View, kind: ResourceType) -> Option<Seen> {
     }
 }
 
+/// The bytes of the descriptor slot at `handle`, read as `kind`: samplers
+/// take 16 of a view's 32 (the rest is 0 here, not the next slot's).
+fn slot_bytes(handle: u64, kind: ResourceType) -> [u64; 4] {
+    // SAFETY: a descriptor slot of a live title heap (the caller found its
+    // heap), of its kind's size.
+    unsafe {
+        if kind == ResourceType::Sampler {
+            let [a, b] = (handle as *const [u64; 2]).read_unaligned();
+            [a, b, 0, 0]
+        } else {
+            (handle as *const [u64; 4]).read_unaligned()
+        }
+    }
+}
+
 /// Whether what `seen` depended on still stands for the slot at `handle`.
 fn stands(seen: Seen, handle: u64) -> bool {
     match seen {
@@ -233,9 +248,7 @@ impl Memo {
         if mode == 0 {
             return Entry::Off;
         }
-        // SAFETY: a descriptor slot of a live title heap (the caller found
-        // its heap).
-        let bytes = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let bytes = slot_bytes(handle, kind);
         let key = (handle, kind);
         count(LOOKUPS);
         let hit = match self.0.get(&key) {
@@ -397,7 +410,17 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::mode_rule;
+    use super::{ResourceType, mode_rule, slot_bytes};
+
+    /// A sampler's slot ends after 16 bytes: the one behind it is not looked at.
+    #[test]
+    fn a_sampler_slot_is_16_bytes() {
+        let slots = [1u64, 2, 3, 4];
+        let at = slots.as_ptr() as u64;
+        assert_eq!(slot_bytes(at, ResourceType::Sampler), [1, 2, 0, 0]);
+        assert_eq!(slot_bytes(at + 16, ResourceType::Sampler), [3, 4, 0, 0]);
+        assert_eq!(slot_bytes(at, ResourceType::Srv), slots);
+    }
 
     #[test]
     fn the_memo_is_off_unless_asked_for() {

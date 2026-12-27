@@ -1162,7 +1162,7 @@ impl State {
                             }
                         }
                     }
-                    values[u.index as usize] = match fresh {
+                    let value = match fresh {
                         Some(&(_, offset)) => offset,
                         None if is_root_view_offset(u) => {
                             // Where the root address lies in the copy its view shows.
@@ -1194,6 +1194,10 @@ impl State {
                         }
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                    // (The parameter's size, in dwords, is the root signature's.)
+                    if let Some(at) = values.get_mut(u.index as usize) {
+                        *at = value;
+                    }
                 }
                 // mac (prep115, `WINMAC_READ_MARKS=host`): the read marks
                 // left to the host, from the user data the shader gets, and
