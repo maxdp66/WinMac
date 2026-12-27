@@ -163,13 +163,9 @@ impl Bindings {
         Self { keys, options, buttons }
     }
 
-    pub(super) fn remap(&self, mut bits: u32) -> u32 {
-        let mut mapped = 0;
-        while bits != 0 {
-            mapped |= self.buttons[bits.trailing_zeros() as usize];
-            bits &= bits - 1;
-        }
-        mapped
+    #[cfg(test)]
+    pub(super) fn remap(&self, bits: u32) -> u32 {
+        remapped(&self.buttons, bits)
     }
 
     pub(super) fn keys(&self, action: &str) -> &[u8] {
@@ -387,11 +383,37 @@ impl Watcher {
         if self.last_modified == Some(modified) {
             return None;
         }
-        self.last_modified = Some(modified);
+        // Kept only once the file is read: an editor may hold it now, and the next look tries again.
         let text = std::fs::read_to_string(path).ok()?;
+        self.last_modified = Some(modified);
         tracing::info!(path = %path.display(), "controls: reloaded after edit");
         Some(Bindings::parse(&text))
     }
+}
+
+/// What each pad button gives the title, for the host pads: set from the file at the first use and with every
+/// change of the bindings.
+static PAD_BUTTONS: std::sync::Mutex<Option<[u32; PAD.len()]>> = std::sync::Mutex::new(None);
+
+/// The host pads take `bindings`' buttons from now on.
+pub(super) fn use_buttons(bindings: &Bindings) {
+    *PAD_BUTTONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(bindings.buttons);
+}
+
+/// A host pad's buttons as the title gets them.
+#[cfg(windows)]
+pub(super) fn remap_pad(bits: u32) -> u32 {
+    let buttons = *PAD_BUTTONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| load().buttons);
+    remapped(&buttons, bits)
+}
+
+fn remapped(buttons: &[u32; PAD.len()], mut bits: u32) -> u32 {
+    let mut mapped = 0;
+    while bits != 0 {
+        mapped |= buttons[bits.trailing_zeros() as usize];
+        bits &= bits - 1;
+    }
+    mapped
 }
 
 /// Reads the file, writing the template when there is none.
@@ -428,6 +450,31 @@ fn controller_mapping_is_simultaneous_and_independent_of_keys() {
     assert_eq!(map.remap(B | RIGHT_STICK), A | RIGHT_STICK);
     assert!(map.held("move_up", b"I"));
     assert_eq!(Bindings::default().remap(0x3fff), 0x3fff);
+}
+
+/// A change that could not be read is not taken as read.
+#[test]
+fn the_watcher_tries_again_after_a_failed_read() {
+    let path = std::env::temp_dir().join(format!("winmac-controls-watch-{}.ini", std::process::id()));
+    // Not UTF-8: metadata can be read, the text cannot.
+    std::fs::write(&path, [0xff, 0xfe, 0xff]).unwrap();
+    let mut watcher = Watcher {
+        path: Some(path.clone()),
+        last_check: std::time::Instant::now(),
+        last_modified: None,
+    };
+    let mut look = || {
+        std::thread::sleep(std::time::Duration::from_millis(510));
+        watcher.poll()
+    };
+    assert!(look().is_none());
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, "pad_a = b").unwrap();
+    // The same time stamp as the read that failed.
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    assert_eq!(look().expect("read once it can be").remap(super::A), super::B);
+    assert!(look().is_none(), "read once");
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

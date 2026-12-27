@@ -1091,14 +1091,18 @@ impl Hub {
             state.menu_release.filter(taken, connection, &mut pads, &mut keys, &mut mouse);
             if !taken {
                 if let Some(reloaded) = state.controls_watcher.poll() {
+                    bind::use_buttons(&reloaded);
                     state.play.bindings = reloaded;
                 }
                 // Changed in the settings menu: in use from its closing poll.
                 if bind::REWRITTEN.swap(false, Ordering::AcqRel) {
                     state.play.bindings = bind::load();
+                    bind::use_buttons(&state.play.bindings);
                 }
+                // The title's menus get the sticks as they are. Asked at most once a poll.
+                let gameplay = LazyLock::new(|| crate::modules::title_controls::look().playing);
                 for pad in pads.iter_mut().flatten() {
-                    *pad = sticks::shape_pad(*pad, || true);
+                    *pad = sticks::shape_pad(*pad, || *gameplay);
                 }
                 state.prompts.poll(pads, &keys, mouse, connection, &script_keys);
             }
@@ -2002,6 +2006,8 @@ struct XInputShared {
     // A poll already inside Wine can finish after the native pad takes over.
     generation: AtomicU64,
     rumble: (Mutex<RumbleQueue>, std::sync::Condvar),
+    /// Held from the generation's last check to the end of a rumble call.
+    sending: Mutex<()>,
     #[cfg(test)]
     shutdown: AtomicBool,
 }
@@ -2022,6 +2028,7 @@ impl XInputShared {
                 }),
                 std::sync::Condvar::new(),
             ),
+            sending: Mutex::new(()),
             #[cfg(test)]
             shutdown: AtomicBool::new(false),
         }
@@ -2048,10 +2055,14 @@ impl XInputShared {
     }
 
     // Only called for a change of input owner. Ordinary rearming keeps
-    // pending rumble, but a different controller must never inherit it.
+    // pending rumble, but a different controller must never inherit it. A
+    // rumble call under way is waited for: none starts or ends after this.
     fn suspend_for_native(&self) {
         self.set_may_ask(false);
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let _sending = lock(&self.sending);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
         *self.slots.lock().unwrap_or_else(|e| e.into_inner()) = [None; PADS];
         self.rumble.0.lock().unwrap_or_else(|e| e.into_inner()).pending = [None; PADS];
     }
@@ -2297,6 +2308,7 @@ impl AsyncXInput {
                     }
                 };
                 let (generation, (slot, low, high)) = next;
+                let _sending = super::lock(&rumble_shared.sending);
                 if rumble_shared.generation.load(Ordering::Acquire) != generation {
                     continue;
                 }
@@ -2856,7 +2868,7 @@ mod host {
                     dualsense::Route::Empty => return None,
                     dualsense::Route::Native(mut pad, packet) => {
                         if !xbox_layout() {
-                            pad.buttons = MAPPING.remap(pad.buttons);
+                            pad.buttons = bind::remap_pad(pad.buttons);
                         }
                         self.watch.pad(slot, Some((pad, packet)), now());
                         return Some(pad);
@@ -2881,7 +2893,7 @@ mod host {
                 if let Some((ref mut pad, _)) = polled
                     && !xbox_layout()
                 {
-                    pad.buttons = MAPPING.remap(pad.buttons);
+                    pad.buttons = bind::remap_pad(pad.buttons);
                 }
                 self.watch.pad(slot, polled, t);
                 let out = self.rearm.pad(slot, Some(polled), t);
@@ -2905,10 +2917,9 @@ mod host {
                 return self.rearm.pad(slot, Some(None), t);
             }
             self.empty_until[slot] = None;
-            static MAPPING: LazyLock<bind::Bindings> = LazyLock::new(bind::load);
             let mut pad = convert(&state.Gamepad);
             if !xbox_layout() {
-                pad.buttons = MAPPING.remap(pad.buttons);
+                pad.buttons = bind::remap_pad(pad.buttons);
             }
             let packet = state.dwPacketNumber;
             self.watch.pad(slot, Some((pad, packet)), t);
@@ -4146,6 +4157,39 @@ mod tests {
         assert_eq!(shared.slot(0), snap[0]);
         shared.set_rumble(0, 300, 400);
         assert_eq!(shared.take_pending_rumble(), Some((0, 300, 400)));
+    }
+
+    /// A rumble call under way ends before the takeover does, and none
+    /// starts after it.
+    #[test]
+    fn native_takeover_waits_for_a_rumble_call_under_way() {
+        let (entered, inside) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let sent = std::sync::Arc::new(AtomicU64::new(0));
+        let count = sent.clone();
+        let spawn = |f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().spawn(f);
+        let xinput = AsyncXInput::start_with(
+            spawn,
+            spawn,
+            Duration::from_millis(1),
+            EMPTY_SLOT_RECHECK,
+            |_| None,
+            move |_, _, _| {
+                let _ = entered.send(());
+                let _ = gone.recv();
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        xinput.shared.set_rumble(0, 100, 200);
+        inside.recv().unwrap();
+        let shared = xinput.shared.clone();
+        let takeover = std::thread::spawn(move || shared.suspend_for_native());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!takeover.is_finished(), "took over under a rumble call");
+        go.send(()).unwrap();
+        takeover.join().unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        drop(go);
     }
 
     #[test]
