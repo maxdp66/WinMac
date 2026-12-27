@@ -124,9 +124,31 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
 
+/// The names in the title's `tail`, with `.` and `..` resolved: `..` stops
+/// at the drive's root, as it does at a real drive's.
+fn names(tail: &[u16]) -> Vec<&[u16]> {
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    parts
+}
+
+/// Whether `tail` has a `..`, which the host would resolve past the folder
+/// the drive stands for.
+fn climbs(tail: &[u16]) -> bool {
+    tail.split(|c| SEPARATORS.contains(c)).any(|part| part == [u16::from(b'.'); 2])
+}
+
 /// `root` and the title's `tail` as a `\\?\` path. That form turns off the
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
+/// here ([`names`]).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
     let mut out = if root.starts_with(&VERBATIM) {
@@ -142,17 +164,7 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    for part in parts {
+    for part in names(tail) {
         out.push(backslash);
         out.extend_from_slice(part);
     }
@@ -179,8 +191,25 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives_read();
     let root = drives[index].as_ref()?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+    let climbs = climbs(tail);
+    if if prefix.is_empty() { root.len() + tail.len() >= LONG } else { climbs } {
         let mut out = verbatim(root, tail);
+        out.push(0);
+        return Some(out);
+    }
+    if climbs {
+        let mut out = root.to_vec();
+        for (i, part) in names(tail).into_iter().enumerate() {
+            // A drive's root has its separator.
+            if i > 0 || !out.last().is_some_and(|c| SEPARATORS.contains(c)) {
+                out.push(b'\\'.into());
+            }
+            out.extend_from_slice(part);
+        }
+        // Nothing left: the root itself, as for `X:`.
+        if out.len() == root.len() && !out.last().is_some_and(|c| SEPARATORS.contains(c)) {
+            out.push(b'\\'.into());
+        }
         out.push(0);
         return Some(out);
     }
@@ -1025,6 +1054,22 @@ mod tests {
             Some(format!(r"{}\appdata0.rpf", package.path().display()))
         );
         assert_ne!(mount(dir.path()), Some('G'), "free letters skip fixed ones");
+
+        // `..` stops at the drive's root, whichever way it is written.
+        let package_root = package.path().display();
+        for climbing in [
+            r"G:\..\..\a.txt",
+            "G:/../a.txt",
+            r"g:..\a.txt",
+            r"G:\x\..\..\a.txt",
+            r"G:\x/../..\./a.txt",
+        ] {
+            assert_eq!(tr(climbing.into()), Some(format!(r"{package_root}\a.txt")), "{climbing}");
+        }
+        assert_eq!(tr(r"G:\x\y\..\z.txt".into()), Some(format!(r"{package_root}\x\z.txt")));
+        assert_eq!(tr(r"G:\..".into()), Some(format!(r"{package_root}\")));
+        assert_eq!(tr(r"\\?\G:\..\..\a.txt".into()), Some(format!(r"\\?\{package_root}\a.txt")));
+        assert_eq!(tr(r"G:\a..b\...\c".into()), Some(format!(r"{package_root}\a..b\...\c")), "names with dots");
 
         // Long ones take the `\\?\` form, cleaned up as the host would.
         let long = "d".repeat(250);
