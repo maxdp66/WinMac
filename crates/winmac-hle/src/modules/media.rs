@@ -88,13 +88,19 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             }
             None => (rest, false),
         };
+        let raw = path;
         let whole = percent_decode(path);
         let path = percent_decode(path.trim_start_matches(['/', '\\'])).replace('/', "\\");
         if !drive(&path) {
             // With no host named, a path that starts with two separators
             // names one: `file:////server/share` is `\\server\share`.
-            if !this_machine && share(&whole) {
-                return Err((scheme, host_of(whole.trim_start_matches(['/', '\\']))));
+            // After `localhost` the first separator only ends the host, but
+            // two written as escapes behind it are a share's to whoever
+            // decodes them.
+            let named = if this_machine { whole.strip_prefix(['/', '\\']).unwrap_or(&whole) } else { &whole };
+            let escaped = !this_machine || path_escapes_a_separator(raw);
+            if escaped && share(named) {
+                return Err((scheme, host_of(named.trim_start_matches(['/', '\\']))));
             }
             // A local file without a drive: the host resolves it as is.
             return Ok(with_nul(url));
@@ -110,6 +116,12 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
 
 fn with_nul(s: &[u16]) -> Vec<u16> {
     s.iter().copied().chain([0]).collect()
+}
+
+/// Whether the separators `path` starts with include an escaped one.
+fn path_escapes_a_separator(path: &str) -> bool {
+    let rest = path.trim_start_matches(['/', '\\']);
+    rest.get(..3).is_some_and(|e| e.eq_ignore_ascii_case("%5c") || e.eq_ignore_ascii_case("%2f"))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -574,6 +586,14 @@ mod tests {
             assert_eq!(asked(path), Err(("unc".into(), "server".into())), "{path}");
         }
         for url in SHARE_URLS {
+            assert_eq!(asked(url), Err(("file".into(), "server".into())), "{url}");
+        }
+        // Escaped separators name a share even behind `localhost`.
+        for url in [
+            "file://localhost/%5C%5Cserver/share/a.mp4",
+            "file://localhost/%2F%5cserver/share/a.mp4",
+            "file://LOCALHOST/%5C/server/share/a.mp4",
+        ] {
             assert_eq!(asked(url), Err(("file".into(), "server".into())), "{url}");
         }
         // Local files that look alike still pass: one leading separator, a
