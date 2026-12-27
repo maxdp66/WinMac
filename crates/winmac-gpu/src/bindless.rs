@@ -991,10 +991,18 @@ fn reuse_heap_textures(
             }
             let staging = match staging {
                 Some(s) => s.clone(),
-                None => match crate::texture::staging(*r as This, &texture.texture) {
-                    Some(s) => staging.insert(s).clone(),
-                    None => continue,
-                },
+                None => {
+                    // A resource may have gone since the walk: it leaves the
+                    // census first ([`forget`]), so one still there under
+                    // its lock is alive, and the same if its texture is.
+                    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let same = inner.textures.contains_key(r)
+                        && crate::resource::made_copy(*r as This).is_some_and(|t| Arc::ptr_eq(&t, texture));
+                    match same.then(|| crate::texture::staging(*r as This, &texture.texture)).flatten() {
+                        Some(s) => staging.insert(s).clone(),
+                        None => continue,
+                    }
+                }
             };
             if staged.insert(Arc::as_ptr(&staging)) {
                 work.push((staging, texture.clone()));
